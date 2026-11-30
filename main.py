@@ -9,6 +9,17 @@ import typer
 import polars as pl
 import altair as alt
 
+from max_stats.cluster import (
+    TRAIN_CURVE_TYPES,
+    TRAIN_GROUPS,
+    choose_k,
+    choose_train_clusters,
+    cluster_trip_data,
+    fit_train_clusters,
+    train_cluster_input,
+    train_cluster_page_data,
+    trip_embeddings,
+)
 from max_stats.utils import (
     BOOKING_DAY,
     DATA_FOLDER,
@@ -1468,6 +1479,264 @@ def best_time_evolution(
                 "observations",
             )
         )
+
+
+def top_trips_data(n_trips: int) -> dict:
+    """Monthly best time to book of the ``n_trips`` trips with the most seats.
+
+    Trips are origin and destination names as written in the data, ranked by
+    the number of observations (train leg x daily snapshot, full history) that
+    had a MAXJEUNE seat. A trip's numbers are the same as those of
+    ``best-time-evolution --origin <origin> --destination <destination>``,
+    but all trips are computed in a single pass (filtering each trip with
+    ``trip_filter`` takes about 2s per snapshot for 100 trips).
+    """
+    table = booking_lead_time_table(
+        condition=pl.struct(
+            origin=pl.col("origine"),
+            destination=pl.col("destination"),
+            month=pl.col("date").dt.truncate("1mo"),
+        ),
+        split_periods=False,
+    ).unnest("condition")
+    ranking = (
+        # Legs between two stations of the same city (Lyon Part-Dieu ->
+        # Perrache, both "LYON (intramuros)") are not trips
+        table.filter(pl.col("origin") != pl.col("destination"))
+        .group_by("origin", "destination")
+        .agg(pl.col("available", "total").sum())
+        .sort(["available", "total", "origin"], descending=[True, True, False])
+        .head(n_trips)
+    )
+    trips = ["origin", "destination"]
+    table = table.join(ranking.select(trips), on=trips, how="semi").with_columns(
+        condition=pl.struct(*trips, "month")
+    )
+    best = best_booking_time(table.drop(*trips, "month")).unnest("condition")
+    months = sorted(table["month"].unique().to_list())
+    month_index = {month: i for i, month in enumerate(months)}
+
+    result = []
+    for rank, row in enumerate(ranking.iter_rows(named=True), start=1):
+        in_trip = (pl.col("origin") == row["origin"]) & (
+            pl.col("destination") == row["destination"]
+        )
+        # probability[month][days_before], null when the cell was not observed
+        probability = [[None] * 31 for _ in months]
+        for cell in table.filter(in_trip, pl.col("days_before") <= 30).iter_rows(named=True):
+            probability[month_index[cell["month"]]][cell["days_before"]] = round(
+                cell["probability"], 4
+            )
+        result.append(
+            {
+                "origin": row["origin"],
+                "destination": row["destination"],
+                "rank": rank,
+                "available": row["available"],
+                "total": row["total"],
+                "probability": probability,
+                "best": [
+                    {
+                        "month": month_index[b["month"]],
+                        "best": b["best_days_before"],
+                        "second": b["second_best_days_before"],
+                        "probability": round(b["best_probability"], 4),
+                        "observations": b["observations"],
+                    }
+                    for b in best.filter(in_trip).sort("month").iter_rows(named=True)
+                ],
+            }
+        )
+
+    requests = has_missing_requests()
+    return {
+        "generated": f"{requests['requests_end']:%Y-%m-%d}",
+        "departures_from": f"{requests['requests_start'] + timedelta(days=31):%Y-%m-%d}",
+        "months": [f"{month:%Y-%m}" for month in months],
+        "trips": result,
+    }
+
+
+@app.command()
+def cluster_trips(
+    k: int = typer.Option(
+        6, help="Number of clusters (6: most stable in --choose-k, Nov. 2026)."
+    ),
+    n_trips: int = typer.Option(100, help="Number of trips (with the most seats) to cluster."),
+    levels: int = typer.Option(100, help="Quantile levels per month in the embedding."),
+    seed: int = typer.Option(0, help="Random seed of k-means."),
+    choose: bool = typer.Option(
+        False,
+        "--choose-k",
+        help="Only print the scores to choose k (gap statistic, silhouette, "
+        "bootstrap stability) for k = 1..--max-k, without clustering.",
+    ),
+    max_k: int = typer.Option(12, help="Largest k tried by --choose-k."),
+):
+    """Cluster trips by their full (days before departure x month) matrix,
+    with k-means on the Wasserstein-2 distance between booking-day
+    distributions (see ``wasserstein_embedding``).
+
+    Two trips are close when, month by month, their seats appear at the same
+    number of days before departure, whatever their overall availability.
+    Writes ``trip_clusters.csv`` and ``trip_clusters.svg`` (barycenter of
+    each cluster) to ``data/generated``. With ``--choose-k``, prints the
+    scores of ``choose_k`` instead and writes them to ``choose_k.csv``.
+    """
+    data = top_trips_data(n_trips)
+    trips, months = data["trips"], data["months"]
+
+    if choose:
+        X, filled = trip_embeddings(data, levels)
+        print(
+            f"{len(trips)} trips x {len(months)} months, {filled} "
+            "trip-months without seats filled with the trip's average"
+        )
+        scores = choose_k(X, len(months), max_k=max_k, seed=seed)
+        scores.write_csv(generated_file("choose_k.csv"))
+        with pl.Config(tbl_rows=-1, float_precision=3):
+            print(scores)
+
+        gap, sd = scores["gap"].to_list(), scores["gap_sd"].to_list()
+        gap_k = next(
+            (i + 1 for i in range(len(gap) - 1) if gap[i] >= gap[i + 1] - sd[i + 1]),
+            None,
+        )
+        tried = scores.filter(pl.col("k") >= 2)
+        print(
+            "Gap statistic (smallest k with gap(k) >= gap(k+1) - sd(k+1)): "
+            + (f"k = {gap_k}" if gap_k else f"no k up to {max_k}")
+        )
+        print(f"Best silhouette: k = {tried.sort('silhouette')['k'][-1]}")
+        print(f"Most stable: k = {tried.sort('stability')['k'][-1]}")
+        return
+
+    result = cluster_trip_data(data, k=k, levels=levels, seed=seed)
+    print(
+        f"{len(trips)} trips x {len(months)} months, {result['filled_months']} "
+        f"trip-months without seats filled with the trip's average, "
+        f"silhouette {result['silhouette']:.3f}"
+    )
+
+    clusters = pl.DataFrame(
+        {
+            "origin": [t["origin"] for t in trips],
+            "destination": [t["destination"] for t in trips],
+            "rank": [t["rank"] for t in trips],
+            "available": [t["available"] for t in trips],
+            "group": [label + 1 for label in result["labels"]],
+            "distance_days": result["distance"],
+        }
+    ).sort("group", "distance_days")
+    clusters.write_csv(generated_file("trip_clusters.csv"))
+
+    barycenters = pl.DataFrame(
+        [
+            {"group": c + 1, "month": f"{month}-01", "days_before": d, "share": share}
+            for c, matrix in enumerate(result["barycenters"])
+            for month, row in zip(months, matrix)
+            for d, share in enumerate(row)
+        ]
+    ).with_columns(pl.col("month").str.to_date())
+
+    with pl.Config(tbl_rows=-1, fmt_str_lengths=40):
+        for c in range(k):
+            members = clusters.filter(pl.col("group") == c + 1)
+            recent = result["median_day"][c, -6:]
+            print(
+                f"\nGroup {c + 1}: {len(members)} trips, median booking day of the seats "
+                f"over the last 6 months: {', '.join(f'{d:.0f}' for d in recent)}"
+            )
+            print(members.select("rank", "origin", "destination", "distance_days").head(8))
+
+    plot = (
+        alt.Chart(barycenters, title="Barycentre de chaque groupe de trajets (Wasserstein)")
+        .mark_rect()
+        .encode(
+            x=alt.X(
+                "yearmonth(month):O",
+                title="Mois de départ",
+                axis=alt.Axis(format="%b %y", labelAngle=-45),
+            ),
+            y=alt.Y(
+                "days_before:O",
+                title="Jours avant le départ",
+                sort="descending",
+                axis=alt.Axis(values=list(range(0, 31, 5))),
+            ),
+            color=alt.Color(
+                "share:Q",
+                title="Part des places du mois",
+                scale=alt.Scale(range=THEME["ramp"]),
+                legend=alt.Legend(format=".0%", orient="right"),
+            ),
+            facet=alt.Facet(
+                "group:N",
+                title=None,
+                columns=2,
+                header=alt.Header(labelExpr="'Groupe ' + datum.value", labelFontSize=12),
+            ),
+        )
+        .properties(width=320, height=200)
+    )
+    plot.save(generated_file("trip_clusters.svg"))
+    print(f"\nClusters written to {generated_file('trip_clusters.csv')} and trip_clusters.svg")
+
+
+@app.command()
+def cluster_trains(
+    curve_types: int = typer.Option(TRAIN_CURVE_TYPES, help="Number of typical booking curves."),
+    groups: int = typer.Option(TRAIN_GROUPS, help="Number of groups of train services."),
+    min_dates: int = typer.Option(100, help="Keep services proposed on at least this many dates."),
+    seed: int = typer.Option(0, help="Random seed."),
+    choose: bool = typer.Option(
+        False, "--choose", help="Only print the scores of the hyperparameter grid (choose_train_clusters)."
+    ),
+):
+    """Cluster train services by their seat matrix (days before departure x
+    departure date, see ``service_matrices``), for departures since
+    ``SERVICES_FROM``.
+
+    Distance: each matrix is treated as a sample of booking curves (its
+    columns). The curves of all services are summarised by ``curve_types``
+    typical curves (k-means); a service is described by the share of its
+    columns of each type, and two services are compared with the Hellinger
+    distance between these shares. Groups are found with k-means on that
+    distance. Writes ``data/generated/train_clusters.csv`` (or
+    ``choose_train_clusters.csv`` with ``--choose``).
+    """
+    data = train_cluster_input(min_dates)
+    print(f"{len(data['matrices'])} services, {len(data['curves'])} booking curves")
+    if choose:
+        scores = choose_train_clusters(data, seed=seed)
+        scores.write_csv(generated_file("choose_train_clusters.csv"))
+        best = scores.filter(pl.col("groups") >= 3).sort("stability", "silhouette")[-1]
+        with pl.Config(tbl_rows=-1, float_precision=3):
+            print(scores)
+        print(f"Most stable with at least 3 groups: {best['curve_types'][0]} curve types, {best['groups'][0]} groups")
+        return
+
+    fit = fit_train_clusters(data, curve_types, groups, seed)
+    clusters = data["services"].with_columns(
+        group=pl.Series(fit["labels"] + 1),
+        distance=pl.Series(fit["distance"]).round(3),
+        dates=pl.Series(data["observed"].sum(axis=1)),
+    ).drop("row", "id")
+    clusters.sort("group", "distance").write_csv(generated_file("train_clusters.csv"))
+    page = train_cluster_page_data(data, fit, n_members=5)
+    for g, group in enumerate(page["groups"], start=1):
+        print(
+            f"\nGroup {g}: {group['size']} services, {group['seat_share']:.1%} of cells with a seat, "
+            f"median departure {int(group['median_hour'])}h{round(group['median_hour'] % 1 * 60):02d}, "
+            f"{group['peak_share']:.0%} of departures in peak periods"
+        )
+        print("  main trips:", "; ".join(f"{o} -> {d} ({n})" for o, d, n in group["top_trips"]))
+        top = sorted(range(curve_types), key=lambda i: -group["curve_shares"][i])[:4]
+        for i in top:
+            curve = page["curve_types"][i]
+            print(f"  {group['curve_shares'][i]:5.1%} curve type {i + 1}: seat probability J-29..J-0 "
+                  + "".join(" .:-=+*#%@"[min(9, int(p * 10))] for p in reversed(curve)))
+    print(f"\nWritten to {generated_file('train_clusters.csv')}")
 
 
 @app.command()
