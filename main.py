@@ -13,6 +13,8 @@ MAXJEUNE_DATA_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/d
 STATIONS_DATA_URL = "https://raw.githubusercontent.com/trainline-eu/stations/refs/heads/master/stations.csv"
 # Simplified outline of metropolitan France (IGN Admin Express, Licence Ouverte)
 FRANCE_GEOJSON_URL = "https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/metropole-version-simplifiee.geojson"
+# Shape and maximum speed of each section of the French rail network (SNCF Réseau)
+RAIL_LINES_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/vitesse-maximale-nominale-sur-ligne/exports/geojson"
 DATA_FOLDER = Path("data")
 SCHEMA = {"date": pl.Date, "request_date": pl.Datetime}
 TRAIN = [
@@ -360,14 +362,207 @@ def rail_network_segments() -> pl.DataFrame:
     return segments.group_by("station_a", "station_b").agg(trains=pl.len())
 
 
+def to_km(lonlat):
+    """Equirectangular projection of (longitude, latitude) rows to km, fine
+    for distances within France."""
+    import numpy as np
+
+    lonlat = np.asarray(lonlat, dtype=float)
+    return lonlat * [111.2 * np.cos(np.radians(46.5)), 111.2]
+
+
+def rail_graph(max_junction_gap_km: float = 0.5):
+    """Graph of the rail network (from ``download-aux``).
+
+    Nodes are the vertices of the track shapes, edges join consecutive
+    vertices and weigh the travel time at the maximum speed of the section.
+    Sections that meet at a junction do not always share a vertex: the end of
+    a section is joined to the nearest vertex of another section closer than
+    ``max_junction_gap_km``.
+
+    Returns the (longitude, latitude) of each node and the edges as a dict
+    ``(node, node) -> hours`` (smallest node first).
+    """
+    import numpy as np
+    from scipy.spatial import KDTree
+
+    features = json.loads((DATA_FOLDER / "rail_lines.geojson").read_text())["features"]
+    nodes: dict[tuple[float, float], int] = {}
+    node_sections: list[set[int]] = []
+    speeds: dict[tuple[int, int], float] = {}
+    ends = []
+    for section, feature in enumerate(features):
+        ids = []
+        for lon, lat in feature["geometry"]["coordinates"]:
+            node = nodes.setdefault((round(lon, 5), round(lat, 5)), len(nodes))
+            if node == len(node_sections):
+                node_sections.append(set())
+            node_sections[node].add(section)
+            ids.append(node)
+        ends += [ids[0], ids[-1]]
+        speed = float(feature["properties"]["v_max"])
+        for u, v in zip(ids, ids[1:]):
+            if u != v:
+                edge = (min(u, v), max(u, v))
+                speeds[edge] = max(speed, speeds.get(edge, 0))
+
+    lonlat = np.array(list(nodes))
+    xy = to_km(lonlat)
+    tree = KDTree(xy)
+    for end in ends:
+        distances, neighbors = tree.query(xy[end], k=20, distance_upper_bound=max_junction_gap_km)
+        for distance, neighbor in zip(distances, neighbors):
+            if neighbor < len(xy) and not node_sections[neighbor] & node_sections[end]:
+                speeds.setdefault((min(end, neighbor), max(end, neighbor)), 30.0)
+                break
+
+    pairs = np.array(list(speeds))
+    hours = np.linalg.norm(xy[pairs[:, 0]] - xy[pairs[:, 1]], axis=1) / np.array(list(speeds.values()))
+    return lonlat, dict(zip(map(tuple, pairs.tolist()), hours.tolist()))
+
+
+def route_segments(segments: pl.DataFrame, max_snap_km: float = 3.0) -> list[dict]:
+    """Route each segment between consecutive stops along the rail tracks.
+
+    ``segments`` has ``station_a``, ``station_b``, ``trains`` and the
+    coordinates of both stations. Each segment follows the fastest path
+    between the tracks nearest to its stations, and its trains are added to
+    each piece of track on that path: trains sharing tracks add up instead of
+    being drawn as parallel lines.
+
+    Some stations are farther than ``max_snap_km`` from the tracks: abroad,
+    or on the few lines missing from the rail lines dataset (e.g. Arcachon).
+    A straight line joins them to their nearest track. Segments with both
+    stations off the tracks, or that cannot be routed, are straight lines.
+
+    Returns GeoJSON ``LineString`` features with a ``trains`` property, one
+    for each stretch of track (or straight line) with the same number of
+    trains.
+    """
+    import numpy as np
+    from scipy.sparse import coo_array
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial import KDTree
+
+    lonlat, hours = rail_graph()
+    pairs = np.array(list(hours))
+    graph = coo_array(
+        (list(hours.values()), (pairs[:, 0], pairs[:, 1])), shape=(len(lonlat),) * 2
+    ).tocsr()
+    stations = segments.select(
+        "longitude_a", "latitude_a", "longitude_b", "latitude_b"
+    ).to_numpy().reshape(-1, 2, 2)
+    snap_distance, snap = KDTree(to_km(lonlat)).query(to_km(stations.reshape(-1, 2)))
+    snap = snap.reshape(-1, 2)
+    on_tracks = snap_distance.reshape(-1, 2) <= max_snap_km
+    routed = on_tracks.any(axis=1)
+
+    track_trains: dict[tuple[int, int], int] = {}
+    # Straight lines, as ((lon, lat), (lon, lat)) -> trains
+    straight_trains: dict[tuple, int] = {}
+
+    def add_straight(start, end, trains):
+        line = tuple(sorted([tuple(np.round(start, 4)), tuple(np.round(end, 4))]))
+        straight_trains[line] = straight_trains.get(line, 0) + trains
+
+    trains = segments["trains"].to_list()
+    sources = np.unique(snap[routed, 0])
+    for chunk in np.array_split(sources, max(1, len(sources) // 50)):
+        _, predecessors = dijkstra(
+            graph, directed=False, indices=chunk, return_predecessors=True
+        )
+        row_of_source = {source: i for i, source in enumerate(chunk)}
+        for i in np.flatnonzero(routed & np.isin(snap[:, 0], chunk)):
+            source, node = snap[i]
+            previous = predecessors[row_of_source[source]]
+            if node != source and previous[node] < 0:
+                routed[i] = False  # unreachable, drawn as a straight line below
+                continue
+            while node != source:
+                edge = (min(node, previous[node]), max(node, previous[node]))
+                track_trains[edge] = track_trains.get(edge, 0) + trains[i]
+                node = previous[node]
+            for end in np.flatnonzero(~on_tracks[i]):
+                add_straight(stations[i, end], lonlat[snap[i, end]], trains[i])
+    for i in np.flatnonzero(~routed):
+        print("Straight line for", *segments.row(int(i))[:2])
+        add_straight(stations[i, 0], stations[i, 1], trains[i])
+
+    straight = [
+        {
+            "type": "Feature",
+            "geometry": {"type": "LineString", "coordinates": [list(start), list(end)]},
+            "properties": {"trains": n},
+        }
+        for (start, end), n in straight_trains.items()
+    ]
+    return straight + track_stretches(track_trains, lonlat)
+
+
+def track_stretches(track_trains: dict, lonlat, min_vertex_km: float = 1.0) -> list[dict]:
+    """Merge consecutive track edges with the same number of trains into
+    GeoJSON lines, keeping one vertex every ``min_vertex_km`` (enough for a
+    map of France and keeps the SVG small)."""
+    neighbors: dict[int, list[int]] = {}
+    for u, v in track_trains:
+        neighbors.setdefault(u, []).append(v)
+        neighbors.setdefault(v, []).append(u)
+
+    def trains(u, v):
+        return track_trains[(min(u, v), max(u, v))]
+
+    def continues(node, previous):
+        """Next node of a stretch through ``node``, if the stretch goes on."""
+        if len(neighbors[node]) != 2:
+            return None
+        following = next(n for n in neighbors[node] if n != previous)
+        return following if trains(previous, node) == trains(node, following) else None
+
+    xy = to_km(lonlat)
+    visited = set()
+    features = []
+    # Stretches start at nodes where they cannot go on, then loops remain
+    starts = [n for n in neighbors if len(neighbors[n]) != 2]
+    starts += [n for n in neighbors if len(neighbors[n]) == 2]
+    for start in starts:
+        for node in neighbors[start]:
+            if (min(start, node), max(start, node)) in visited:
+                continue
+            path = [start, node]
+            visited.add((min(start, node), max(start, node)))
+            while (following := continues(path[-1], path[-2])) is not None:
+                edge = (min(path[-1], following), max(path[-1], following))
+                if edge in visited:
+                    break
+                visited.add(edge)
+                path.append(following)
+            kept = [path[0]]
+            for n in path[1:-1]:
+                if ((xy[n] - xy[kept[-1]]) ** 2).sum() >= min_vertex_km**2:
+                    kept.append(n)
+            kept.append(path[-1])
+            features.append(
+                {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[round(c, 4) for c in lonlat[n]] for n in kept],
+                    },
+                    "properties": {"trains": trains(path[0], path[1])},
+                }
+            )
+    return features
+
+
 def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
     """Map of the rail network of all the trips in the dataset, the width of
-    each segment being proportional to the number of trains running on it.
+    each track being proportional to the number of trains running on it.
 
-    Segments are straight lines between consecutive stops. Segments with less
-    than ``min_share`` of the trains of the busiest one are too thin to be seen
-    and are dropped (they are mostly stops missing from some snapshots). Requires
-    ``download-aux`` for station coordinates and the France outline.
+    Segments between consecutive stops are routed along the tracks (see
+    ``route_segments``). Tracks with less than ``min_share`` of the trains of
+    the busiest one are too thin to be seen and are dropped. Requires
+    ``download-aux`` for station coordinates, rail lines and the France
+    outline.
     """
     coordinates = station_coordinates()
     segments = rail_network_segments()
@@ -382,12 +577,12 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
     missing = segments.filter(pl.any_horizontal(pl.all().is_null()))
     if len(missing) > 0:
         print("No coordinates for segments", missing.select("station_a", "station_b"))
-    # Thick segments are drawn last, on top of the thin ones
-    segments = (
-        segments.drop("iata")
-        .drop_nulls()
-        .filter(pl.col("trains") >= min_share * pl.col("trains").max())
-        .sort("trains")
+    tracks = route_segments(segments.drop("iata").drop_nulls())
+    max_trains = max(track["properties"]["trains"] for track in tracks)
+    # Thick tracks are drawn last, on top of the thin ones
+    tracks = sorted(
+        (t for t in tracks if t["properties"]["trains"] >= min_share * max_trains),
+        key=lambda t: t["properties"]["trains"],
     )
 
     france = json.loads((DATA_FOLDER / "france.geojson").read_text())
@@ -395,20 +590,26 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
         fill=NO_DATA, stroke=BORDER, strokeWidth=0.6, aria=False
     )
     network = (
-        alt.Chart(segments)
+        alt.Chart(alt.Data(values=tracks))
         # No aria labels: they would triple the size of the SVG
-        .mark_rule(color=THEME["main"], strokeCap="round", aria=False)
+        .mark_geoshape(
+            filled=False,
+            stroke=THEME["main"],
+            strokeCap="round",
+            strokeJoin="round",
+            aria=False,
+        )
         .encode(
-            longitude="longitude_a:Q",
-            latitude="latitude_a:Q",
-            longitude2="longitude_b:Q",
-            latitude2="latitude_b:Q",
             strokeWidth=alt.StrokeWidth(
-                "trains:Q",
+                "properties.trains:Q",
                 # Width proportional to the number of trains
-                scale=alt.Scale(domain=[0, segments["trains"].max()], range=[0, 6]),
+                scale=alt.Scale(domain=[0, max_trains], range=[0, 6]),
                 legend=alt.Legend(
-                    title="Trains", format="~s", orient="top", titleOrient="left"
+                    title="Trains",
+                    format="~s",
+                    orient="top",
+                    titleOrient="left",
+                    symbolType="stroke",
                 ),
             ),
         )
@@ -552,6 +753,10 @@ def download_aux():
         (DATA_FOLDER / "france.geojson").write_bytes(response.read())
     print(f"Downloaded France outline to {DATA_FOLDER / "france.geojson"}")
 
+    with urlopen(RAIL_LINES_URL) as response:
+        (DATA_FOLDER / "rail_lines.geojson").write_bytes(response.read())
+    print(f"Downloaded rail lines to {DATA_FOLDER / "rail_lines.geojson"}")
+
 
 @app.command()
 def update_readme():
@@ -571,7 +776,7 @@ def update_readme():
         title=alt.Title(
             "Trajets disponibles chaque jour (MAXJEUNE et au total) "
             "et réseau parcouru par ces trajets",
-            subtitle="Carte : épaisseur proportionnelle au nombre de trains entre deux arrêts",
+            subtitle="Carte : épaisseur proportionnelle au nombre de trains passés sur chaque voie",
             subtitleColor=MUTED,
         ),
     )
