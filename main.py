@@ -9,13 +9,24 @@ import typer
 import polars as pl
 import altair as alt
 
+from max_stats.utils import (
+    BOOKING_DAY,
+    DATA_FOLDER,
+    HAS_SEAT,
+    IATA_MATCH,
+    MAXJEUNE_FOLDER,
+    PEAK_FROM,
+    holiday_peak_days,
+    station_coordinates,
+    trip_filters,
+)
+
 MAXJEUNE_DATA_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/tgvmax/exports/csv"
 STATIONS_DATA_URL = "https://raw.githubusercontent.com/trainline-eu/stations/refs/heads/master/stations.csv"
 # Simplified outline of metropolitan France (IGN Admin Express, Licence Ouverte)
 FRANCE_GEOJSON_URL = "https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/metropole-version-simplifiee.geojson"
 # Shape and maximum speed of each section of the French rail network (SNCF Réseau)
 RAIL_LINES_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/vitesse-maximale-nominale-sur-ligne/exports/geojson"
-DATA_FOLDER = Path("data")
 SCHEMA = {"date": pl.Date, "request_date": pl.Datetime}
 TRAIN = [
     "date",
@@ -25,8 +36,6 @@ TRAIN = [
     "heure_depart",
     "heure_arrivee",
 ]
-IATA_MATCH = {"FRPAZ": "FRESB", "FRPNO": "FRCCP"}
-HAS_SEAT = pl.col("od_happy_card") == "OUI"
 REQUEST_DAY = pl.col("request_date").dt.date()
 # Departure and arrival times are "HH:MM" strings in the raw CSV files
 PARSE_TIMES = pl.col("heure_depart", "heure_arrivee").str.to_time("%H:%M")
@@ -34,7 +43,6 @@ PARSE_TIMES = pl.col("heure_depart", "heure_arrivee").str.to_time("%H:%M")
 
 app = typer.Typer()
 
-MAXJEUNE_FOLDER = DATA_FOLDER / "maxjeune"
 # Tables computed by the analysis commands (not versioned)
 GENERATED_FOLDER = DATA_FOLDER / "generated"
 
@@ -164,23 +172,6 @@ def dated_file(folder: Path, request_date: datetime) -> Path:
         suffix += 1
 
     return path
-
-
-def trip_filters(name="name", axe="axe"):
-    """Filters to remove trips that have an inconsistent name or are oustide of
-    MAXJEUNE scope
-
-    - Some origins/destinations are described as TBD, then with a name in the
-      files. I remove pairs with TBD as name.
-    - Some origin/destinations are empty strings.I remove them.
-    - Some origins/destinations correspond to buses. I remove them.
-    - Some origins/destinations correspond to international train stations. I
-      remove them.
-    """
-    return (
-        ~pl.col(name).is_in(["TBD", ""]),
-        ~pl.col(axe).is_in(["AUTOCAR SNCF", "INTERNATIONAL"]),
-    )
 
 
 def requested_days() -> pl.LazyFrame:
@@ -814,7 +805,9 @@ def update_readme():
 
 
 def booking_lead_time_table(
-    condition: pl.Expr | None = None, split_periods: bool = True
+    condition: pl.Expr | None = None,
+    split_periods: bool = True,
+    where: pl.Expr | None = None,
 ) -> pl.DataFrame:
     """Probability that a MAXJEUNE seat is available, by days before departure.
 
@@ -842,6 +835,10 @@ def booking_lead_time_table(
     one curve per destination, ``pl.col("axe") == "SUD EST"`` gives one curve
     for True and one for False. The expression should be constant for a given
     train leg (``TRAIN``), otherwise the leg is split between several values.
+
+    ``where`` is an optional polars expression evaluated on the raw rows to
+    keep only some of them, e.g. ``trip_filter("PARIS (intramuros)", "FRBOJ")``
+    to restrict the table to one trip.
     """
     if split_periods:
         period = (
@@ -863,12 +860,7 @@ def booking_lead_time_table(
             pl.col("date").is_between(first_request + timedelta(days=31), last_request)
         ).then(pl.lit("Historique complet"))
 
-    booking_day = (
-        pl.col("request_date")
-        .dt.replace_time_zone("UTC")
-        .dt.convert_time_zone("Europe/Paris")
-        + pl.duration(hours=2)
-    ).dt.date()
+    booking_day = BOOKING_DAY
     keys = ["period", "days_before"]
     if condition is not None:
         keys.append("condition")
@@ -888,6 +880,7 @@ def booking_lead_time_table(
                 *trip_filters(name="origine"),
                 *trip_filters(name="destination"),
                 ~pl.col("axe").str.starts_with("OUIGO"),
+                pl.lit(True) if where is None else where,
             )
             .with_columns(
                 period=period,
@@ -902,61 +895,209 @@ def booking_lead_time_table(
             .collect(engine="streaming")
         )
 
+    def merge(counts: list[pl.DataFrame]) -> pl.DataFrame:
+        return pl.concat(counts).group_by(keys).agg(pl.col("available", "total").sum())
+
+    # Sum the snapshots by batches: with a fine-grained condition (e.g. one
+    # value per trip), concatenating all of them first does not fit in memory.
+    files = sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
+    counts = merge(
+        [merge([snapshot_counts(f) for f in files[i : i + 50]]) for i in range(0, len(files), 50)]
+    )
+    return counts.with_columns(probability=pl.col("available") / pl.col("total")).sort(keys)
+
+
+# Big stations, as hubs: hub name -> station names in the data
+HUBS = {
+    "Paris": ["PARIS (intramuros)", "PARIS MONTPARNASSE VAUGIRARD"],
+    "Lyon": ["LYON (intramuros)", "LYON ST EXUPERY TGV."],
+    "Marseille": ["MARSEILLE ST CHARLES", "MARSEILLE BLANCARDE"],
+    "Lille": ["LILLE (intramuros)"],
+    "Bordeaux": ["BORDEAUX ST JEAN"],
+    "Rennes": ["RENNES"],
+    "Nantes": ["NANTES"],
+    "Toulouse": ["TOULOUSE MATABIAU"],
+    "Strasbourg": ["STRASBOURG"],
+    "Montpellier": ["MONTPELLIER SAINT ROCH", "MONTPELLIER SUD DE FRANCE"],
+}
+PERIODS = {"2026": "Départs depuis mars 2026", "2025": "Départs en 2025"}
+AFFLUENCE = ["Hors forte affluence", "Forte affluence"]
+
+
+def affluence() -> pl.Expr:
+    """``AFFLUENCE`` label of a train leg, from its departure date and time."""
+    peak_day = pl.col("date").dt.weekday().is_in([5, 7]) | pl.col("date").is_in(
+        holiday_peak_days()
+    )
     return (
-        pl.concat(map(snapshot_counts, sorted(MAXJEUNE_FOLDER.glob("*.parquet"))))
-        .group_by(keys)
-        .agg(pl.col("available", "total").sum())
-        .with_columns(probability=pl.col("available") / pl.col("total"))
-        .sort(keys)
+        pl.when(peak_day & (pl.col("heure_depart") >= PEAK_FROM))
+        .then(pl.lit(AFFLUENCE[1]))
+        .otherwise(pl.lit(AFFLUENCE[0]))
+    )
+
+
+def hub_of(name: str) -> pl.Expr:
+    """Hub of the ``name`` station column (``"origine"`` or ``"destination"``),
+    null for other stations."""
+    stations = {station.upper(): hub for hub, names in HUBS.items() for station in names}
+    return pl.col(name).str.to_uppercase().replace_strict(stations, default=None)
+
+
+def hub_lead_time_table(period: str) -> pl.DataFrame:
+    """Number of trips with a MAXJEUNE seat by hub, direction, MAXJEUNE
+    period (``affluence``: peak or off-peak, from the departure date and
+    time) and days before departure: mean and standard deviation over the
+    departure dates.
+
+    A trip is a train leg (``TRAIN``) whose origin (direction "Départs") or
+    destination ("Arrivées") is a station of the hub; legs within one hub
+    (e.g. Lyon Part-Dieu -> Perrache) are left out. For each departure date
+    and number of days before departure, the amount is the number of such
+    legs that had a seat in that day's snapshot. Days with two snapshots
+    are averaged, days without snapshot are left out, and so are departures
+    after the last snapshot (whose 30-day window is not complete). A date
+    counts for a period only if it has trains in that period: peak means
+    are over Fridays, Sundays and holiday eves, and only count the trains
+    leaving from ``PEAK_FROM``.
+    """
+    origin, destination = hub_of("origine"), hub_of("destination")
+    table = (
+        booking_lead_time_table(
+            condition=pl.struct(
+                origin_hub=origin,
+                destination_hub=destination,
+                date=pl.col("date"),
+                affluence_type=affluence(),
+            ),
+            where=(origin.is_not_null() | destination.is_not_null())
+            & origin.ne_missing(destination),
+        )
+        .filter(pl.col("period") == PERIODS[period])
+        .unnest("condition")
+    )
+    # Number of snapshots of each booking day (one row of each file is enough)
+    snapshots = (
+        pl.concat(
+            pl.scan_parquet(file).select(booking_day=BOOKING_DAY).head(1).collect()
+            for file in sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
+        )
+        .group_by("booking_day")
+        .agg(snapshots=pl.len())
+    )
+
+    by_date = (
+        pl.concat(
+            [
+                table.filter(pl.col(column).is_not_null()).select(
+                    hub=column,
+                    direction=pl.lit(direction),
+                    *["affluence_type", "date", "days_before", "available"],
+                )
+                for column, direction in (("origin_hub", "Départs"), ("destination_hub", "Arrivées"))
+            ]
+        )
+        .group_by("hub", "direction", "affluence_type", "date", "days_before")
+        .agg(pl.col("available").sum())
+        .with_columns(booking_day=pl.col("date") - pl.duration(days=pl.col("days_before")))
+        .join(snapshots, on="booking_day")
+        .filter(pl.col("date") <= snapshots["booking_day"].max())
+        .with_columns(amount=pl.col("available") / pl.col("snapshots"))
+    )
+    return (
+        by_date.group_by("hub", "direction", "affluence_type", "days_before")
+        .agg(
+            mean=pl.col("amount").mean(),
+            std=pl.col("amount").std(),
+            departure_dates=pl.len(),
+        )
+        .with_columns(
+            lower=(pl.col("mean") - pl.col("std")).clip(lower_bound=0),
+            upper=pl.col("mean") + pl.col("std"),
+        )
+        .sort("hub", "direction", "affluence_type", "days_before")
     )
 
 
 @app.command()
-def booking_lead_time():
-    """Estimate the best time to book: probability that a MAXJEUNE seat is
-    available as a function of the number of days before departure."""
+def booking_lead_time(
+    period: str = typer.Option(
+        "2026", help="Departures since March 2026 ('2026') or in 2025 ('2025')."
+    ),
+):
+    """Number of trips with a MAXJEUNE seat as a function of the number of
+    days before departure, for trips leaving and arriving at each hub
+    (``HUBS``): mean over the departure dates, with a band of one standard
+    deviation (see ``hub_lead_time_table``).
 
-    table = booking_lead_time_table()
-    table.write_csv(generated_file("booking_lead_time.csv"))
+    Writes ``assets/booking_lead_time.svg`` and
+    ``data/generated/booking_lead_time_hubs.csv``.
+    """
+    if period not in PERIODS:
+        raise typer.BadParameter(f"--period must be one of {', '.join(PERIODS)}")
+    table = hub_lead_time_table(period)
+    table.write_csv(generated_file("booking_lead_time_hubs.csv"))
 
-    with pl.Config(tbl_rows=100):
-        print(table.pivot(on="period", index="days_before", values="probability"))
-
-    for best in best_booking_time(table).iter_rows(named=True):
+    best = (
+        table.sort("mean", "days_before", descending=True)
+        .group_by("hub", "direction", "affluence_type", maintain_order=True)
+        .first()
+        .sort("hub", "direction", "affluence_type")
+    )
+    for row in best.iter_rows(named=True):
         print(
-            f"{best['period']}: best time = {best['best_days_before']} days before "
-            f"departure ({best['best_probability']:.1%} of trains have a MAXJEUNE seat)"
+            f"{row['hub']:<12} {row['direction']:<9} {row['affluence_type']:<20} "
+            f"best time = {row['days_before']:>2} days "
+            f"before departure ({row['mean']:.1f} ± {row['std']:.1f} trips with a seat, "
+            f"{row['departure_dates']} departure dates)"
         )
 
+    labels = {"Départs": "Départs de la ville", "Arrivées": "Arrivées dans la ville"}
+    data = table.with_columns(direction=pl.col("direction").replace_strict(labels))
+    color = alt.Color(
+        "affluence_type:N",
+        title="Période MAXJEUNE",
+        scale=alt.Scale(domain=AFFLUENCE, range=[THEME["main"], THEME["accent"]]),
+    )
+    x = alt.X(
+        "days_before:Q",
+        title="Jours avant le départ",
+        scale=alt.Scale(reverse=True, domain=[30, 0]),
+    )
+    band = alt.Chart().mark_area(opacity=0.2).encode(
+        x=x, y=alt.Y("lower:Q"), y2="upper:Q", color=color
+    )
+    line = alt.Chart().mark_line(strokeWidth=2).encode(
+        x=x,
+        y=alt.Y("mean:Q", title="Trajets avec une place"),
+        color=color,
+        tooltip=[
+            alt.Tooltip("affluence_type:N", title="Période"),
+            alt.Tooltip("days_before:Q", title="Jours avant"),
+            alt.Tooltip("mean:Q", title="Moyenne", format=".1f"),
+            alt.Tooltip("std:Q", title="Écart-type", format=".1f"),
+        ],
+    )
     plot = (
-        alt.Chart(
-            table,
-            width=400,
-            height=200,
-            title="Probabilité qu'une place MAXJEUNE soit disponible",
+        alt.layer(band, line, data=data)
+        .properties(width=260, height=120)
+        .facet(
+            row=alt.Row("hub:N", title=None, sort=list(HUBS), header=alt.Header(labelFontSize=12)),
+            column=alt.Column(
+                "direction:N", title=None, sort=list(labels.values()), header=alt.Header(labelFontSize=12)
+            ),
         )
-        .mark_line(point=alt.OverlayMarkDef(size=20), strokeWidth=2)
-        .encode(
-            x=alt.X(
-                "days_before",
-                title="Jours avant le départ",
-                scale=alt.Scale(reverse=True, domain=[30, 0]),
-            ),
-            y=alt.Y(
-                "probability",
-                title="Trains avec une place disponible",
-                axis=alt.Axis(format="%"),
-            ),
-            color=alt.Color(
-                "period",
-                scale=alt.Scale(
-                    domain=["Départs depuis mars 2026", "Départs en 2025"],
-                    range=[THEME["main"], THEME["context"]],
-                ),
-            ).legend(title=None),
+        .resolve_scale(y="independent")
+        .properties(
+            title=alt.Title(
+                "Trajets avec une place MAXJEUNE selon le jour de réservation",
+                subtitle=f"{PERIODS[period]} · forte affluence : vendredi et dimanche à partir de "
+                f"{PEAK_FROM:%H}h, veilles et fins de ponts et jours fériés · "
+                "moyenne par jour de départ, zone : ± un écart-type · échelles différentes par ville",
+            )
         )
     )
     plot.save("assets/booking_lead_time.svg")
+    print("Figure saved to assets/booking_lead_time.svg")
 
 
 def best_booking_time(table: pl.DataFrame, min_observations: int = 0) -> pl.DataFrame:
@@ -991,20 +1132,49 @@ def best_booking_time(table: pl.DataFrame, min_observations: int = 0) -> pl.Data
     )
 
 
-def station_coordinates() -> pl.DataFrame:
-    """Latitude and longitude of each MAXJEUNE iata code (from download-aux)."""
-    return (
-        pl.scan_parquet(DATA_FOLDER / "stations.parquet")
-        .drop_nulls(["iata", "latitude", "longitude"])
-        .group_by("iata")
-        .agg(
-            # Prefer the main station when several stations share a code
-            pl.col("latitude", "longitude")
-            .sort_by("is_main_station", descending=True, nulls_last=True)
-            .first()
-        )
-        .collect()
+def station_filter(name: str, station: str) -> pl.Expr:
+    """Rows whose ``name`` (``"origine"`` or ``"destination"``) is ``station``.
+
+    ``station`` is either an iata code (``FRBOJ``) or a station name as
+    written in the data (``"PARIS (intramuros)"``, case insensitive). A name
+    can cover several iata codes, e.g. all the stations of Paris.
+    """
+    station = station.strip().upper()
+    return (pl.col(f"{name}_iata") == station) | (
+        pl.col(name).str.to_uppercase() == station
     )
+
+
+def trip_filter(origin: str | None = None, destination: str | None = None) -> pl.Expr:
+    """Rows of the trip from ``origin`` to ``destination`` (see ``station_filter``).
+
+    Either end can be ``None`` to keep all the origins or destinations.
+    """
+    filters = [
+        station_filter(name, station)
+        for name, station in (("origine", origin), ("destination", destination))
+        if station is not None
+    ]
+    return pl.all_horizontal(filters) if filters else pl.lit(True)
+
+
+def matched_stations(origin: str | None, destination: str | None) -> pl.DataFrame:
+    """Station names and iata codes of the trip, raising if it is never served."""
+    matched = (
+        scan_files()
+        .filter(trip_filter(origin, destination))
+        .group_by("origine", "origine_iata", "destination", "destination_iata")
+        .agg(rows=pl.len())
+        .sort("rows", descending=True)
+        .collect(engine="streaming")
+    )
+    if len(matched) == 0:
+        raise typer.BadParameter(
+            f"No train from {origin or 'anywhere'} to {destination or 'anywhere'}. "
+            "Use an iata code (e.g. FRBOJ) or a station name as written in the "
+            "data (e.g. 'PARIS (intramuros)')."
+        )
+    return matched
 
 
 @app.command()
@@ -1159,20 +1329,60 @@ def availability_map(
 
 
 @app.command()
-def best_time_evolution():
+def best_time_evolution(
+    origin: str | None = typer.Option(
+        None, help="Origin station: iata code (FRPMO) or name ('PARIS (intramuros)')."
+    ),
+    destination: str | None = typer.Option(
+        None, help="Destination station: iata code (FRBOJ) or name ('BORDEAUX ST JEAN')."
+    ),
+    min_observations: int = typer.Option(
+        0, help="Drop months with fewer observations (train leg x snapshot)."
+    ),
+):
     """Plot the evolution of the best day to book, per month of departure.
 
     Uses the full history (departures whose 30-day booking window was fully
     observed). The heatmap shows, for each month, the probability of finding a
     seat at each booking day relative to the month's best day, which removes
     seasonal variations of the overall level.
+
+    By default all trips are pooled. With ``--origin`` and/or
+    ``--destination``, only the trains of that trip are used, and the figure
+    and table are written to ``data/generated`` instead of ``assets``.
     """
+    title = "Évolution du meilleur moment pour réserver une place MAXJEUNE"
+    figure = Path("assets/best_time_evolution.svg")
+    best_file = "best_time_by_month.csv"
+    where = None
+    if origin is not None or destination is not None:
+        stations = matched_stations(origin, destination)
+        print("Trip stations:")
+        print(stations)
+
+        def label(name: str, station: str | None) -> str:
+            if station is None:
+                return "toutes gares"
+            return " / ".join(stations[name].unique(maintain_order=True).to_list())
+
+        trip = f"{label('origine', origin)} → {label('destination', destination)}"
+        title = [title, trip]
+        slug = re.sub(
+            r"[^a-z0-9]+", "-", f"{origin or 'all'}_{destination or 'all'}".lower()
+        ).strip("-")
+        figure = generated_file(f"best_time_evolution_{slug}.svg")
+        best_file = f"best_time_by_month_{slug}.csv"
+        where = trip_filter(origin, destination)
+
     table = booking_lead_time_table(
-        condition=pl.col("date").dt.truncate("1mo"), split_periods=False
+        condition=pl.col("date").dt.truncate("1mo"), split_periods=False, where=where
     )
-    best = best_booking_time(table).rename({"condition": "month"})
+    best = best_booking_time(table, min_observations).rename({"condition": "month"})
+    if len(best) == 0:
+        print("No month with a MAXJEUNE seat for this trip.")
+        raise typer.Exit(1)
     table = table.rename({"condition": "month"})
-    best.drop("period").write_csv(generated_file("best_time_by_month.csv"))
+    best.drop("period").write_csv(generated_file(best_file))
 
     relative = table.join(
         best.select("month", "best_probability"), on="month", maintain_order="left"
@@ -1242,13 +1452,22 @@ def best_time_evolution():
         .properties(
             width=520,
             height=300,
-            title="Évolution du meilleur moment pour réserver une place MAXJEUNE",
+            title=title,
         )
     )
-    plot.save("assets/best_time_evolution.svg")
+    plot.save(figure)
+    print(f"Figure saved to {figure}")
 
     with pl.Config(tbl_rows=40):
-        print(best.select("month", "best_days_before", "second_best_days_before", "best_probability"))
+        print(
+            best.select(
+                "month",
+                "best_days_before",
+                "second_best_days_before",
+                "best_probability",
+                "observations",
+            )
+        )
 
 
 @app.command()
