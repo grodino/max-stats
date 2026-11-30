@@ -556,11 +556,12 @@ def track_stretches(track_trains: dict, lonlat, min_vertex_km: float = 1.0) -> l
 
 def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
     """Map of the rail network of all the trips in the dataset, the width of
-    each track being proportional to the number of trains running on it.
+    each track growing with the logarithm of the number of trains running on
+    it.
 
     Segments between consecutive stops are routed along the tracks (see
     ``route_segments``). Tracks with less than ``min_share`` of the trains of
-    the busiest one are too thin to be seen and are dropped. Requires
+    the busiest one are dropped (rarely used tracks). Requires
     ``download-aux`` for station coordinates, rail lines and the France
     outline.
     """
@@ -602,14 +603,24 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
         .encode(
             strokeWidth=alt.StrokeWidth(
                 "properties.trains:Q",
-                # Width proportional to the number of trains
-                scale=alt.Scale(domain=[0, max_trains], range=[0, 6]),
+                # Width linear in log(trains), from the least to the most
+                # used track
+                scale=alt.Scale(
+                    type="log", domain=[min_share * max_trains, max_trains], range=[0.05, 7]
+                ),
                 legend=alt.Legend(
                     title="Trains",
                     format="~s",
                     orient="top",
                     titleOrient="left",
                     symbolType="stroke",
+                    # Two values per order of magnitude (1, 3, 10, 30...)
+                    values=[
+                        m * 10**k
+                        for k in range(1, 9)
+                        for m in (1, 3)
+                        if min_share * max_trains <= m * 10**k <= max_trains
+                    ],
                 ),
             ),
         )
@@ -776,7 +787,7 @@ def update_readme():
         title=alt.Title(
             "Trajets disponibles chaque jour (MAXJEUNE et au total) "
             "et réseau parcouru par ces trajets",
-            subtitle="Carte : épaisseur proportionnelle au nombre de trains passés sur chaque voie",
+            subtitle="Carte : épaisseur selon le nombre de trains passés sur chaque voie (échelle logarithmique)",
             subtitleColor=MUTED,
         ),
     )
