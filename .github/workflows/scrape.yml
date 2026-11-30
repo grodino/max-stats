@@ -34,6 +34,8 @@ jobs:
       run: uv sync --locked
     - name: Run the scraper
       run: uv run main.py download-maxjeune
+    - name: Download station coordinates and France outline
+      run: uv run main.py download-aux
     - name: Update readme
       run: uv run main.py update-readme
     - name: Commit and push

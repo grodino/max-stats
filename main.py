@@ -220,6 +220,11 @@ def missing_request_days() -> pl.DataFrame:
     )
 
 
+# Size of the side by side panels of the README figure
+README_PLOT = {"width": 300, "height": 220}
+README_MAP = {"width": 320, "height": 320}
+
+
 def plot_n_trains_availability() -> alt.Chart:
     """Plot the number of available trips in the next 30 days at each request date"""
 
@@ -248,7 +253,7 @@ def plot_n_trains_availability() -> alt.Chart:
             x=alt.X(
                 "request_date",
                 title="Date de la recherche",
-                axis=alt.Axis(format="%B %Y"),
+                axis=alt.Axis(format="%b %Y"),
             ),
             y=alt.Y("value", title="Nombre de trajets"),
             color=color,
@@ -265,23 +270,156 @@ def plot_n_trains_availability() -> alt.Chart:
         .mark_point(filled=True, size=30, opacity=0.9)
         .encode(
             x=alt.X("request_date"),
-            y=alt.value(200),
+            y=alt.datum(0),
             color=color,
         )
     )
 
-    plot = (
-        alt.layer(
-            lines,
-            missing_ticks,
-            width=400,
-            height=200,
-            title="Historique du nombre de trajets MAXJEUNE et au total, disponibles chaque jour",
-        )
-        .configure_axisX(labelAngle=45)
+    plot = alt.layer(
+        lines,
+        missing_ticks,
+        **README_PLOT,
     )
 
     return plot
+
+
+def minutes_of_day(column: str) -> pl.Expr:
+    """Minutes since midnight of a time column."""
+    return pl.col(column).dt.hour().cast(pl.Int32) * 60 + pl.col(column).dt.minute()
+
+
+def rail_network_segments() -> pl.DataFrame:
+    """Number of trains running between each pair of consecutive stops.
+
+    The dataset lists origin/destination pairs sold on a train, not its route,
+    and not every pair is sold (e.g. night trains only sell trips to Paris
+    from their southern stops). The route of a train is rebuilt from the
+    times of all its stops: departure time at an origin, arrival time at a
+    destination, counted from the departure of its longest trip (the first
+    stop) so that trains running past midnight are ordered correctly.
+    Segments are undirected (``station_a`` < ``station_b``) and ``trains``
+    counts distinct (``date``, ``train_no``) over all the snapshots. Filtered
+    trips (``trip_filters``) are dropped.
+
+    Files are processed one at a time: the unique legs of the whole history do
+    not fit in the memory of the CI runner.
+    """
+    train = ["date", "train_no"]
+    day = 24 * 60
+
+    def file_segments(file: Path) -> pl.DataFrame:
+        legs = (
+            pl.scan_parquet(file)
+            .filter(*trip_filters(name="origine"), *trip_filters(name="destination"))
+            .select(
+                *train,
+                "origine_iata",
+                "destination_iata",
+                departure=minutes_of_day("heure_depart"),
+                arrival=minutes_of_day("heure_arrivee"),
+            )
+            .with_columns(
+                start=pl.col("departure")
+                .sort_by((pl.col("arrival") - pl.col("departure")) % day)
+                .last()
+                .over(train)
+            )
+        )
+        stops = pl.concat(
+            [
+                legs.select(*train, "start", station="origine_iata", time="departure"),
+                legs.select(*train, "start", station="destination_iata", time="arrival"),
+            ]
+        )
+        return (
+            stops.group_by(*train, "station")
+            .agg(offset=((pl.col("time") - pl.col("start")) % day).min())
+            .sort(*train, "offset", "station")
+            .with_columns(next_stop=pl.col("station").shift(-1).over(train))
+            .drop_nulls("next_stop")
+            .select(
+                *train,
+                station_a=pl.min_horizontal("station", "next_stop"),
+                station_b=pl.max_horizontal("station", "next_stop"),
+            )
+            .unique()
+            .collect()
+        )
+
+    # The same train is listed in ~30 snapshots: deduplicate along the way
+    segments = pl.DataFrame()
+    batch = []
+    files = sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
+    for i, file in enumerate(files):
+        batch.append(file_segments(file))
+        if len(batch) == 50 or i == len(files) - 1:
+            segments = pl.concat([segments, *batch], how="diagonal").unique()
+            batch = []
+
+    return segments.group_by("station_a", "station_b").agg(trains=pl.len())
+
+
+def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
+    """Map of the rail network of all the trips in the dataset, the width of
+    each segment being proportional to the number of trains running on it.
+
+    Segments are straight lines between consecutive stops. Segments with less
+    than ``min_share`` of the trains of the busiest one are too thin to be seen
+    and are dropped (they are mostly stops missing from some snapshots). Requires
+    ``download-aux`` for station coordinates and the France outline.
+    """
+    coordinates = station_coordinates()
+    segments = rail_network_segments()
+    for end in ("a", "b"):
+        segments = segments.with_columns(
+            iata=pl.col(f"station_{end}").replace(IATA_MATCH)
+        ).join(
+            coordinates.rename({"latitude": f"latitude_{end}", "longitude": f"longitude_{end}"}),
+            on="iata",
+            how="left",
+        )
+    missing = segments.filter(pl.any_horizontal(pl.all().is_null()))
+    if len(missing) > 0:
+        print("No coordinates for segments", missing.select("station_a", "station_b"))
+    # Thick segments are drawn last, on top of the thin ones
+    segments = (
+        segments.drop("iata")
+        .drop_nulls()
+        .filter(pl.col("trains") >= min_share * pl.col("trains").max())
+        .sort("trains")
+    )
+
+    france = json.loads((DATA_FOLDER / "france.geojson").read_text())
+    outline = alt.Chart(alt.Data(values=[france])).mark_geoshape(
+        fill=NO_DATA, stroke=BORDER, strokeWidth=0.6, aria=False
+    )
+    network = (
+        alt.Chart(segments)
+        # No aria labels: they would triple the size of the SVG
+        .mark_rule(color=THEME["main"], strokeCap="round", aria=False)
+        .encode(
+            longitude="longitude_a:Q",
+            latitude="latitude_a:Q",
+            longitude2="longitude_b:Q",
+            latitude2="latitude_b:Q",
+            strokeWidth=alt.StrokeWidth(
+                "trains:Q",
+                # Width proportional to the number of trains
+                scale=alt.Scale(domain=[0, segments["trains"].max()], range=[0, 6]),
+                legend=alt.Legend(
+                    title="Trains", format="~s", orient="top", titleOrient="left"
+                ),
+            ),
+        )
+    )
+
+    return alt.layer(
+        outline,
+        network,
+        **README_MAP,
+        projection=alt.Projection(type="conicConformal", parallels=[44, 49], rotate=[-3, 0]),
+    )
 
 
 @app.command()
@@ -423,8 +561,23 @@ def update_readme():
     readme with the total number of request days and missing days
     """
 
-    plot = plot_n_trains_availability()
-    plot.save("assets/n_available_trips.svg")
+    plot = alt.hconcat(
+        plot_n_trains_availability(),
+        plot_rail_network(),
+        spacing=10,
+        # Center the panels vertically, axes and labels of the plot included
+        center=True,
+        bounds="full",
+        title=alt.Title(
+            "Trajets disponibles chaque jour (MAXJEUNE et au total) "
+            "et réseau parcouru par ces trajets",
+            subtitle="Carte : épaisseur proportionnelle au nombre de trains entre deux arrêts",
+            subtitleColor=MUTED,
+        ),
+    )
+    # Shared legends are drawn once for the whole figure, under the title
+    plot = plot.resolve_legend(color="shared", strokeWidth="shared")
+    plot.configure_axisX(labelAngle=45).save("assets/n_available_trips.svg")
 
     # Update the readme
     readme_str = Path("README.md").read_text()

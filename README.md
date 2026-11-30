@@ -6,7 +6,7 @@ Ce dépot sauvegarde les [données](https://ressources.data.sncf.com/api/explore
  
 Ce jeu de données archive **<span id="n_requested_days">790</span> jours** de requêtes du **<span id="requests_start">2024-09-26</span>** au **<span id="requests_end">2026-11-30</span>**. Il manque **<span id="n_missing_days">6</span> jours**. 
 
-![Graphique du nombre de trajets disponible en MAXJEUNE en fonction de la date de réservation](assets/n_available_trips.svg)
+![Graphique du nombre de trajets disponible en MAXJEUNE en fonction de la date de réservation, et carte du réseau parcouru par les trajets (épaisseur proportionnelle au nombre de trains)](assets/n_available_trips.svg)
 
 ## Format
 
