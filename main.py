@@ -18,6 +18,7 @@ from max_stats.cluster import (
     fit_train_clusters,
     train_cluster_input,
     train_cluster_page_data,
+    train_route_map,
     trip_embeddings,
 )
 from max_stats.utils import (
@@ -1555,6 +1556,54 @@ def top_trips_data(n_trips: int) -> dict:
         "months": [f"{month:%Y-%m}" for month in months],
         "trips": result,
     }
+
+
+def write_page(template: str, placeholder: str, data: dict, output: Path) -> int:
+    """Write the HTML ``template`` with ``data`` embedded as JSON in place of
+    ``placeholder``; returns the size of the page."""
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    page = Path(template).read_text().replace(placeholder, payload.replace("</", "<\\/"))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(page)
+    return len(page)
+
+
+def train_groups_data(curve_types: int, groups: int, seed: int) -> dict:
+    """Groups of train services ("Groupes de trains") for a page: their
+    matrices and facts (``train_cluster_page_data``) and the map of their
+    lines (``train_route_map``)."""
+    trains = train_cluster_input()
+    fit = fit_train_clusters(trains, curve_types, groups, seed)
+    data = train_cluster_page_data(trains, fit)
+    data["map"] = train_route_map(trains["services"], fit["labels"])
+    return data
+
+
+@app.command()
+def best_time_page(
+    n_trips: int = typer.Option(100, help="Number of trips in the trip picker."),
+    curve_types: int = typer.Option(TRAIN_CURVE_TYPES, help="Number of typical booking curves."),
+    groups: int = typer.Option(TRAIN_GROUPS, help="Number of groups of train services."),
+    seed: int = typer.Option(0, help="Random seed."),
+    output: Path = typer.Option(GENERATED_FOLDER / "best_time_page.html", help="HTML page to write."),
+):
+    """Interactive page with two sections: "Quand réserver sur votre
+    trajet ?" (pick one of the ``n_trips`` trips with the most seats, see
+    its best day to book and its heatmap) and "Groupes de trains" (the
+    groups of train services found by ``cluster-trains``, with the map of
+    their lines and the seat matrices of their most typical trains).
+
+    The page is ``templates/best_time_page.html`` with the data embedded.
+    Requires ``download-aux`` for the station coordinates and the outline
+    of France.
+    """
+    data = top_trips_data(n_trips)
+    data["trains"] = train_groups_data(curve_types, groups, seed)
+    size = write_page("templates/best_time_page.html", "__PAGE_DATA__", data, output)
+    print(
+        f"{len(data['trips'])} trips, {data['trains']['services']} trains in {groups} groups, "
+        f"page written to {output} ({size / 1e6:.1f} MB)"
+    )
 
 
 @app.command()

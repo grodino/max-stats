@@ -1,17 +1,21 @@
 """Groups of trips ("Groupes de trajets") and of train services ("Groupes
-de trains"). The commands that run them are in main.py: ``cluster-trips``
-and ``cluster-trains``."""
+de trains"). The commands that run them are in main.py: ``cluster-trips``,
+``cluster-trains`` and ``best-time-page`` (which shows the train groups)."""
 
+import json
 from datetime import date, timedelta
 
 import polars as pl
 
 from max_stats.utils import (
     BOOKING_DAY,
+    DATA_FOLDER,
     HAS_SEAT,
+    IATA_MATCH,
     MAXJEUNE_FOLDER,
     PEAK_FROM,
     holiday_peak_days,
+    station_coordinates,
     trip_filters,
 )
 
@@ -412,10 +416,11 @@ def fit_train_clusters(data: dict, curve_types: int, groups: int, seed: int = 0)
 
 
 def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
-    """Groups of train services for a page: for each group,
+    """Groups of train services for the best-time page: for each group,
     its curve-type shares, a few facts, and the matrices of its
     ``n_members`` most typical services, each packed as 2 bits per cell
-    (0: not listed, 1: no seat, 2: seat; cells in date-major order)."""
+    (0: not listed, 1: no seat, 2: seat; cells in date-major order). The
+    map of each group's lines is added by ``train_route_map``."""
     import base64
     import numpy as np
 
@@ -472,4 +477,164 @@ def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
         "services": len(matrices),
         "curve_types": np.round(fit["curve_types"], 3).tolist(),
         "groups": groups,
+    }
+
+
+def train_legs(first: date = SERVICES_FROM) -> pl.DataFrame:
+    """Every leg (train number, date, origin and destination station) listed
+    for departures from ``first``, with the same filters as
+    ``service_matrices`` except legs within one city, which are kept: they
+    help to order a train's stops."""
+    files = [
+        file
+        for file in sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
+        if file.stem[:10] >= f"{first - timedelta(days=31):%Y-%m-%d}"
+    ]
+    return (
+        pl.scan_parquet(files)
+        .filter(
+            *trip_filters(name="origine"),
+            *trip_filters(name="destination"),
+            ~pl.col("axe").str.starts_with("OUIGO"),
+            pl.col("date") >= first,
+        )
+        .select("train_no", "date", *SERVICE, "heure_arrivee", "origine_iata", "destination_iata")
+        .unique()
+        .collect(engine="streaming")
+    )
+
+
+def service_paths(legs: pl.DataFrame) -> pl.DataFrame:
+    """Stations (iata codes) each train service stops at, from its origin to
+    its destination.
+
+    A train (number and date) lists one leg per pair of its stops, so its
+    stops are ordered by their time after the departure of its longest leg
+    (modulo 24 h, for trains running past midnight). A leg then goes through
+    the stops between its origin and destination. A service can be run by
+    several trains that do not all stop at the same stations: it keeps its
+    most frequent sequence of stops (the one of 99 % of its dates on
+    average). Only stops listed in MAXJEUNE are known.
+    """
+    run = ["train_no", "date"]
+
+    def minutes(name: str) -> pl.Expr:
+        return pl.col(name).dt.hour().cast(pl.Int32) * 60 + pl.col(name).dt.minute().cast(pl.Int32)
+
+    legs = legs.with_columns(depart=minutes("heure_depart"), arrive=minutes("heure_arrivee")).with_row_index("leg")
+    start = legs.group_by(run).agg(
+        start=pl.col("depart").sort_by((pl.col("arrive") - pl.col("depart")) % 1440).last()
+    )
+    stops = (
+        pl.concat(
+            [
+                legs.select(*run, iata="origine_iata", minute="depart"),
+                legs.select(*run, iata="destination_iata", minute="arrive"),
+            ]
+        )
+        .join(start, on=run)
+        .group_by(*run, "iata")
+        .agg(offset=((pl.col("minute") - pl.col("start")) % 1440).min())
+        .sort(*run, "offset", "iata")
+        .group_by(run, maintain_order=True)
+        .agg(stops=pl.col("iata"))
+    )
+    legs = legs.join(stops, on=run)
+    position = legs.select("leg", "origine_iata", "destination_iata", "stops").explode("stops").with_columns(
+        k=pl.int_range(pl.len()).over("leg")
+    )
+    origin = position.filter(pl.col("stops") == pl.col("origine_iata")).group_by("leg").agg(first=pl.col("k").min())
+    destination = position.filter(pl.col("stops") == pl.col("destination_iata")).group_by("leg").agg(last=pl.col("k").max())
+    return (
+        legs.join(origin, on="leg")
+        .join(destination, on="leg")
+        .filter(pl.col("last") > pl.col("first"))
+        .with_columns(path=pl.col("stops").list.slice(pl.col("first"), pl.col("last") - pl.col("first") + 1))
+        .group_by(*SERVICE, "path")
+        .len()
+        .sort("len", pl.col("path").list.join(" "), descending=[True, False])
+        .group_by(SERVICE, maintain_order=True)
+        .agg(pl.col("path").first())
+    )
+
+
+def france_outline(decimals: int = 2) -> list:
+    """Rings of the outline of metropolitan France (from download-aux), as
+    [longitude, latitude] points rounded to ``decimals`` (about 1 km)."""
+    geometry = json.loads((DATA_FOLDER / "france.geojson").read_text())["geometry"]
+    polygons = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+    rings = []
+    for polygon in polygons:
+        ring = []
+        for lon, lat in polygon[0]:
+            point = [round(lon, decimals), round(lat, decimals)]
+            if not ring or point != ring[-1]:
+                ring.append(point)
+        if len(ring) > 3:
+            rings.append(ring)
+    return rings
+
+
+def train_route_map(services: pl.DataFrame, labels) -> dict:
+    """Lines of each group of train services, for the best-time page.
+
+    A section joins two successive stops of a service (``service_paths``),
+    in either direction; its count in a group is the number of the group's
+    services that go through it. Returns the stations (name as written in
+    the data, longitude, latitude), each group's sections as [station,
+    station, count] and the outline of France. Requires ``download-aux``.
+    """
+    legs = train_legs()
+    paths = service_paths(legs)
+    sections = (
+        services.select(SERVICE)
+        .with_columns(group=pl.Series(labels))
+        .join(paths, on=SERVICE, how="left", maintain_order="left")
+        .drop_nulls("path")
+        .with_columns(a=pl.col("path").list.slice(0, pl.col("path").list.len() - 1), b=pl.col("path").list.slice(1))
+        .explode("a", "b")
+        .with_columns(
+            a=pl.min_horizontal("a", "b").replace(IATA_MATCH), b=pl.max_horizontal("a", "b").replace(IATA_MATCH)
+        )
+        .group_by("group", "a", "b")
+        .len("count")
+        .sort("group", "count", "a", "b", descending=[False, True, False, False])
+    )
+    names = (
+        pl.concat(
+            [
+                legs.select(iata="origine_iata", name="origine"),
+                legs.select(iata="destination_iata", name="destination"),
+            ]
+        )
+        .with_columns(pl.col("iata").replace(IATA_MATCH))
+        .group_by("iata", "name")
+        .len()
+        .sort("len", "name", descending=[True, False])
+        .group_by("iata", maintain_order=True)
+        .agg(pl.col("name").first())
+    )
+    stations = (
+        pl.concat([sections.select(iata="a"), sections.select(iata="b")])
+        .unique()
+        .join(names, on="iata", how="left")
+        .join(station_coordinates(), on="iata", how="left")
+        .sort("iata")
+    )
+    missing = stations.filter(pl.col("latitude").is_null())
+    if missing.height:
+        print("No coordinates for", ", ".join(missing["iata"].to_list()), "(left out of the map)")
+    stations = stations.drop_nulls("latitude").with_row_index("index")
+    index = dict(zip(stations["iata"], stations["index"]))
+    groups = [[] for _ in range(int(max(labels)) + 1)]
+    for group, a, b, count in sections.iter_rows():
+        if a in index and b in index:
+            groups[group].append([index[a], index[b], count])
+    return {
+        "stations": [
+            [name, round(lon, 3), round(lat, 3)]
+            for name, lon, lat in stations.select("name", "longitude", "latitude").iter_rows()
+        ],
+        "groups": groups,
+        "outline": france_outline(),
     }

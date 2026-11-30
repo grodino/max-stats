@@ -1,0 +1,951 @@
+<meta charset="utf-8">
+<title>Meilleur jour MAXJEUNE</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one reading column; picker, trip figures, trip heatmap, then the train groups (map or seat matrix beside the train list). */
+/* Colors follow the repo figures (main.py THEME): one blue ramp, an orange accent for markers. */
+:root {
+  --bg: #ffffff;
+  --surface: #f3f6fa;
+  --ink: #1f2328;
+  --muted: #57606a;
+  --line: #dde2e8;
+  --axis: #8c8a85;
+  --accent: #e8662a;
+  --focus: #2266b0;
+  --nodata: #eceae6;
+  --r0: #eef4fb; --r1: #c6dbf2; --r2: #8fb8e6; --r3: #4f8fd2; --r4: #2266b0; --r5: #0b3a75;
+  --tip-bg: #1f2328; --tip-fg: #ffffff;
+  --font: "Helvetica Neue", Helvetica, Arial, "Liberation Sans", sans-serif;
+  --step-0: 0.875rem; --step-1: 1rem; --step-2: 1.25rem; --step-3: 1.75rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11151b; --surface: #1a2029; --ink: #e7eaee; --muted: #9aa4b1; --line: #2a323d;
+    --axis: #6b7480; --accent: #f08550; --focus: #6aa6ea; --nodata: #232a33;
+    --r0: #1a2433; --r1: #1d3656; --r2: #255086; --r3: #2f6cb4; --r4: #4f93e0; --r5: #a3cbf6;
+    --tip-bg: #e7eaee; --tip-fg: #11151b;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11151b; --surface: #1a2029; --ink: #e7eaee; --muted: #9aa4b1; --line: #2a323d;
+  --axis: #6b7480; --accent: #f08550; --focus: #6aa6ea; --nodata: #232a33;
+  --r0: #1a2433; --r1: #1d3656; --r2: #255086; --r3: #2f6cb4; --r4: #4f93e0; --r5: #a3cbf6;
+  --tip-bg: #e7eaee; --tip-fg: #11151b;
+  color-scheme: dark;
+}
+
+body { background: var(--bg); color: var(--ink); font-family: var(--font); font-size: var(--step-0); line-height: 1.5; }
+.page {
+  max-width: 64rem; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 2rem 3rem;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem;
+}
+.intro { display: grid; gap: 0.5rem; max-width: 42rem; }
+.eyebrow { margin: 0; color: var(--muted); font-size: 0.75rem; letter-spacing: 0.06em; text-transform: uppercase; }
+h1 { margin: 0; font-size: var(--step-3); line-height: 1.15; font-weight: 600; text-wrap: balance; }
+h2 { margin: 0; font-size: var(--step-2); line-height: 1.25; font-weight: 600; text-wrap: balance; }
+h3 { margin: 0; font-size: var(--step-1); font-weight: 600; }
+.lede { margin: 0; color: var(--muted); font-size: var(--step-1); max-width: 42rem; }
+
+.picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
+.picker label { font-weight: 600; }
+.picker-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+input, select, button { font: inherit; color: var(--ink); }
+.picker input, .picker select, .picker button {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+  padding: 0.55rem 0.7rem; min-height: 2.5rem;
+}
+.picker input { flex: 1 1 12rem; min-width: 0; }
+.picker select { flex: 3 1 20rem; min-width: 0; max-width: 100%; }
+.picker button { flex: 0 0 auto; cursor: pointer; }
+.picker button:hover:not(:disabled) { border-color: var(--focus); }
+.picker button:disabled { color: var(--muted); cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.hint { margin: 0; color: var(--muted); }
+
+.summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.stat { background: var(--bg); padding: 1rem 1.1rem; display: grid; gap: 0.2rem; align-content: start; }
+.stat-label { color: var(--muted); font-size: 0.75rem; letter-spacing: 0.04em; text-transform: uppercase; }
+.stat-value { font-size: var(--step-3); font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.stat-value.accent { color: var(--accent); }
+.stat-note { color: var(--muted); }
+.link-button {
+  justify-self: start; background: none; border: 0; padding: 0; color: var(--focus);
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+
+.chart-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+.chart-head { display: grid; gap: 0.25rem; }
+.chart-sub { margin: 0; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; align-items: center; color: var(--muted); font-size: 0.8125rem; }
+.ramp-steps { display: flex; }
+.ramp-step { display: grid; gap: 0.15rem; justify-items: center; font-variant-numeric: tabular-nums; }
+.ramp-step span:first-child { width: 3rem; height: 0.7rem; }
+.legend-item { display: inline-flex; align-items: center; gap: 0.35rem; }
+.legend svg { overflow: visible; }
+.chart { position: relative; min-width: 0; }
+.chart svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
+.c0 { fill: var(--r0); } .c1 { fill: var(--r1); } .c2 { fill: var(--r2); }
+.c3 { fill: var(--r3); } .c4 { fill: var(--r4); } .c5 { fill: var(--r5); }
+.nd { fill: var(--nodata); }
+.bg-r0 { background: var(--r0); } .bg-r1 { background: var(--r1); } .bg-r2 { background: var(--r2); }
+.bg-r3 { background: var(--r3); } .bg-r4 { background: var(--r4); } .bg-r5 { background: var(--r5); }
+.bg-nd { background: var(--nodata); width: 0.9rem; height: 0.7rem; display: inline-block; }
+.tick { fill: var(--muted); font-size: 11px; font-family: var(--font); font-variant-numeric: tabular-nums; }
+.axis-title { fill: var(--muted); font-size: 11px; font-family: var(--font); }
+.domain { stroke: var(--axis); stroke-width: 1; fill: none; }
+.best { fill: var(--accent); stroke: var(--bg); stroke-width: 1; }
+.second { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+.hover { fill: none; stroke: var(--ink); stroke-width: 1.5; pointer-events: none; }
+.tooltip {
+  position: absolute; z-index: 2; pointer-events: none; max-width: 16rem;
+  background: var(--tip-bg); color: var(--tip-fg); border-radius: 6px; padding: 0.45rem 0.6rem;
+  font-size: 0.8125rem; line-height: 1.4; font-variant-numeric: tabular-nums;
+}
+.tooltip strong, .tooltip span { display: block; }
+
+/* Groups */
+.group-tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.group-tab {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 999px;
+  padding: 0.4rem 0.9rem; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.group-tab:hover { border-color: var(--focus); }
+.group-tab[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.group-tab .count { color: inherit; opacity: 0.7; }
+.group-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(15rem, 19rem); gap: 1.5rem; align-items: start; }
+.group-facts { display: flex; flex-wrap: wrap; gap: 0.5rem 1.75rem; }
+.fact { display: grid; gap: 0.1rem; }
+.fact-value { font-size: var(--step-2); font-weight: 600; }
+#best-day { font-variant-numeric: normal; }
+.fact-label { color: var(--muted); font-size: 0.8125rem; }
+.members { display: grid; gap: 0.5rem; min-width: 0; }
+.members-head { display: flex; justify-content: space-between; gap: 0.5rem; color: var(--muted); font-size: 0.8125rem; }
+.member-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; max-height: 27rem; overflow-y: auto; }
+.member-list li + li { border-top: 1px solid var(--line); }
+.member {
+  width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; align-items: baseline;
+  background: none; border: 0; text-align: left; padding: 0.5rem 0.75rem; cursor: pointer;
+}
+.member:hover { background: var(--surface); }
+.member[aria-current="true"] { background: var(--surface); box-shadow: inset 3px 0 0 var(--accent); }
+.member-name { overflow-wrap: anywhere; }
+.member-meta { color: var(--muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.group-view-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 0.5rem 1rem; }
+.view-actions { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+.member.centre .member-name { font-weight: 600; }
+@media (max-width: 760px) { .group-panel { grid-template-columns: minmax(0, 1fr); } }
+@media (min-width: 761px) { .members { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 1rem); } }
+
+/* Train groups */
+.trains { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; border-top: 1px solid var(--line); padding-top: 2rem; }
+.curve-types { display: grid; gap: 0.5rem; }
+.curve-strip { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.curve { display: grid; justify-items: center; gap: 0.2rem; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.curve svg { display: block; }
+.trips-line { margin: 0; color: var(--muted); }
+.land { fill: var(--surface); stroke: var(--axis); stroke-width: 0.75; stroke-linejoin: round; }
+.route { stroke: var(--r4); stroke-linecap: round; fill: none; }
+.route-hover { stroke: var(--accent); stroke-linecap: round; fill: none; pointer-events: none; }
+.station { fill: var(--ink); stroke: var(--bg); stroke-width: 1; }
+.station-minor { fill: var(--muted); }
+.station-label { fill: var(--ink); font-size: 11px; font-family: var(--font); paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+#train-view { scroll-margin-top: 1rem; }
+#train-map { display: grid; gap: 0.5rem; }
+#train-map[hidden] { display: none; }
+
+.method { display: grid; gap: 0.5rem; max-width: 42rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1.25rem; }
+.method p { margin: 0; }
+.method h3 { color: var(--ink); }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; background: var(--surface); padding: 0.05em 0.3em; border-radius: 4px; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
+</style>
+
+<main class="page">
+  <header class="intro">
+    <p class="eyebrow">MAXJEUNE · données SNCF Open Data</p>
+    <h1>Quand réserver sur votre trajet ?</h1>
+    <p class="lede">Pour chaque mois de départ, la chance de trouver une place MAXJEUNE selon le nombre de jours avant le départ, comparée au meilleur jour du mois.</p>
+  </header>
+
+  <section class="picker" id="picker" aria-label="Choix du trajet">
+    <label for="trip-select">Trajet</label>
+    <div class="picker-row">
+      <input id="trip-search" type="search" placeholder="Filtrer : Lyon, Bordeaux…" autocomplete="off" aria-label="Filtrer les trajets">
+      <select id="trip-select"></select>
+      <button id="swap" type="button">Sens inverse</button>
+    </div>
+    <p class="hint" id="picker-hint">Trajets classés par nombre de places MAXJEUNE observées.</p>
+  </section>
+
+  <section class="summary" id="summary" aria-label="Résumé du trajet">
+    <div class="stat" id="stat-best">
+      <span class="stat-label">Meilleur jour, 6 derniers mois</span>
+      <span class="stat-value accent" id="best-day">—</span>
+      <span class="stat-note" id="best-day-note"></span>
+    </div>
+    <div class="stat" id="stat-chance">
+      <span class="stat-label">Chance au meilleur jour</span>
+      <span class="stat-value" id="best-chance">—</span>
+      <span class="stat-note" id="best-chance-note"></span>
+    </div>
+    <div class="stat" id="stat-seats">
+      <span class="stat-label">Places observées</span>
+      <span class="stat-value" id="seats">—</span>
+      <span class="stat-note" id="seats-note"></span>
+    </div>
+  </section>
+
+  <section class="chart-block" id="heatmap">
+    <div class="chart-head">
+      <h2 id="chart-title">—</h2>
+      <p class="chart-sub">Probabilité de trouver une place, rapportée au meilleur jour du mois de départ</p>
+    </div>
+    <div class="legend" data-legend="Meilleur jour"></div>
+    <div class="chart" id="trip-chart"></div>
+  </section>
+
+  <section class="trains" id="trains" aria-labelledby="trains-title">
+    <div class="chart-head">
+      <h2 id="trains-title">Groupes de trains</h2>
+      <p class="chart-sub" id="trains-sub"></p>
+    </div>
+    <div class="group-tabs" id="train-tabs" role="group" aria-label="Groupes de trains"></div>
+    <div class="group-panel">
+      <div class="chart-block" id="train-view">
+        <div class="group-view-head">
+          <div class="chart-head">
+            <h3 id="train-title">—</h3>
+            <p class="chart-sub" id="train-view-sub"></p>
+          </div>
+          <div class="view-actions">
+            <button class="link-button" id="train-reset" type="button" hidden>Revenir à la carte du groupe</button>
+          </div>
+        </div>
+        <div class="group-facts">
+          <div class="fact"><span class="fact-value" id="train-size">—</span><span class="fact-label">Trains dans le groupe</span></div>
+          <div class="fact"><span class="fact-value" id="train-seats">—</span><span class="fact-label">Cases avec une place</span></div>
+          <div class="fact"><span class="fact-value" id="train-hour">—</span><span class="fact-label">Heure de départ médiane</span></div>
+        </div>
+        <div class="legend" id="train-legend"></div>
+        <div class="chart" id="train-chart"></div>
+        <div class="chart" id="train-map" hidden></div>
+        <div class="curve-types" id="train-curve-types">
+          <h3>Courbes de réservation typiques du groupe</h3>
+          <p class="chart-sub">Chaque colonne d'une matrice est une courbe de réservation. Voici les courbes typiques les plus fréquentes dans le groupe (de J-29 en haut à J-0 en bas, plus foncé : place plus souvent disponible) et la part des colonnes du groupe qui leur ressemblent le plus.</p>
+          <div class="curve-strip" id="train-curves"></div>
+        </div>
+        <p class="trips-line" id="train-trips"></p>
+      </div>
+      <div class="members" id="train-members">
+        <div class="members-head"><span id="train-members-count">—</span><span>dates · places</span></div>
+        <ul class="member-list" id="train-member-list"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="method" id="method">
+    <h3>Méthode</h3>
+    <p>Une observation est un train vu dans une des recherches quotidiennes du jeu de données SNCF, entre 0 et 30 jours avant son départ. La probabilité d'une case est la part des trains du mois qui avaient une place MAXJEUNE à ce nombre de jours du départ. Les cars, les trains internationaux et les OUIGO sont exclus.</p>
+    <p>Les couleurs comparent chaque jour au meilleur jour du même mois, ce qui efface les variations saisonnières du niveau général. Le classement des trajets compte toutes les observations avec une place sur l'historique.</p>
+    <p>Groupes de trains : les trajets entre deux gares d'une même ville sont exclus. Sur la carte, les arrêts de chaque train sont ordonnés par leurs horaires et reliés en ligne droite ; un train régulier circulant avec des arrêts différents selon les jours garde sa suite d'arrêts la plus fréquente. Groupes calculés par <code>uv run main.py cluster-trains</code>.</p>
+    <p id="method-window"></p>
+  </section>
+</main>
+
+<script id="page-data" type="application/json">__PAGE_DATA__</script>
+<script>
+(function () {
+  "use strict";
+  var DATA = JSON.parse(document.getElementById("page-data").textContent);
+  var trips = DATA.trips;
+  var months = DATA.months.map(function (m) {
+    var parts = m.split("-");
+    return new Date(Number(parts[0]), Number(parts[1]) - 1, 1);
+  });
+  var THRESHOLDS = [0.5, 0.7, 0.8, 0.9, 0.95];
+  var RAMP_LABELS = ["< 50 %", "50 %", "70 %", "80 %", "90 %", "95 %+"];
+  var STORAGE_KEY = "maxjeune-trip";
+  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  var nf = new Intl.NumberFormat("fr-FR");
+  var dec1 = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  var dec2 = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  var pct = new Intl.NumberFormat("fr-FR", { style: "percent", maximumFractionDigits: 0 });
+  var pct1 = new Intl.NumberFormat("fr-FR", { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  var monthShort = new Intl.DateTimeFormat("fr-FR", { month: "short", year: "2-digit" });
+  var monthLong = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric" });
+  var dayLong = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric" });
+
+  function $(id) { return document.getElementById(id); }
+  function key(trip) { return trip.origin + "→" + trip.destination; }
+  var byKey = {};
+  trips.forEach(function (t) { byKey[key(t)] = t; });
+
+  // Station names are upper case in the data:
+  // "AIX EN PROVENCE TGV" -> "Aix en Provence TGV"
+  var SMALL = { en: 1, de: 1, du: 1, des: 1, la: 1, le: 1, les: 1, sur: 1, sous: 1, et: 1, "l": 1, "d": 1 };
+  var UPPER = { tgv: 1, cdg: 1 };
+  function pretty(name) {
+    var i = 0;
+    return name.toLowerCase().replace(/[a-zà-ÿ]+/g, function (word, offset) {
+      var first = i++ === 0;
+      if (UPPER[word]) return word.toUpperCase();
+      if (name.charAt(offset - 1) === "(") return word;
+      if (!first && SMALL[word]) return word;
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    });
+  }
+  function tripLabel(t) { return pretty(t.origin) + " → " + pretty(t.destination); }
+  function normalize(s) { return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
+  function relativeClass(rel) {
+    var i = 0;
+    while (i < THRESHOLDS.length && rel >= THRESHOLDS[i]) i++;
+    return "c" + i;
+  }
+  function dayLabel(d) { return d === 0 ? "Jour J" : "J-" + d; }
+  function groupName(c) { return "Groupe " + (c + 1); }
+  var SVG_NS = "http://www.w3.org/2000/svg";
+
+  // Legends (same ramp for both heatmaps, different reference)
+  Array.prototype.forEach.call(document.querySelectorAll("[data-legend]"), function (legend) {
+    var ramp = document.createElement("div");
+    ramp.className = "ramp-steps";
+    RAMP_LABELS.forEach(function (label, i) {
+      var step = document.createElement("span");
+      step.className = "ramp-step";
+      var sw = document.createElement("span");
+      sw.className = "bg-r" + i;
+      var text = document.createElement("span");
+      text.textContent = label;
+      step.appendChild(sw);
+      step.appendChild(text);
+      ramp.appendChild(step);
+    });
+    legend.appendChild(ramp);
+    legend.insertAdjacentHTML("beforeend",
+      '<span class="legend-item"><span class="bg-nd"></span>Pas observé</span>' +
+      '<span class="legend-item"><svg width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true"><circle class="best" r="4.5"></circle></svg></span>' +
+      '<span class="legend-item"><svg width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true"><rect class="second" x="-5" y="-5" width="10" height="10"></rect></svg>Deuxième</span>');
+    var bestLabel = document.createElement("span");
+    bestLabel.className = "legend-best-label";
+    bestLabel.textContent = legend.getAttribute("data-legend");
+    legend.children[2].appendChild(bestLabel);
+  });
+
+  /* Heatmap of a (month x days before) matrix.
+     spec = { values: [month][day] (null = not observed), ref: [month] (value of the
+     reference day, colors are values / ref), markers: [{month, best, second}],
+     tip: function (month, day) -> [lines] } */
+  function Heatmap(container, label) {
+    this.container = container;
+    this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    this.svg.setAttribute("role", "img");
+    this.svg.setAttribute("aria-label", label);
+    this.tip = document.createElement("div");
+    this.tip.className = "tooltip";
+    this.tip.hidden = true;
+    container.appendChild(this.svg);
+    container.appendChild(this.tip);
+    this.spec = null;
+    var self = this;
+    this.svg.addEventListener("pointermove", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerdown", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") self.hideTip(); });
+    var lastWidth = 0;
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () {
+        var w = container.clientWidth;
+        if (w !== lastWidth) { lastWidth = w; if (self.spec) self.draw(self.spec); }
+      }).observe(container);
+    } else {
+      window.addEventListener("resize", function () { if (self.spec) self.draw(self.spec); });
+    }
+  }
+
+  Heatmap.prototype.draw = function (spec) {
+    this.spec = spec;
+    var width = Math.max(this.container.clientWidth, 260);
+    var m = { t: 8, r: 8, b: 46, l: 40 };
+    var cw = (width - m.l - m.r) / months.length;
+    var ch = width < 560 ? 9 : 11;
+    var height = m.t + 31 * ch + m.b;
+    this.geom = { m: m, cw: cw, ch: ch };
+    function y(d) { return m.t + (30 - d) * ch; }
+
+    var out = [];
+    out.push('<rect class="nd" x="' + m.l + '" y="' + m.t + '" width="' + (cw * months.length) + '" height="' + (31 * ch) + '"></rect>');
+    spec.values.forEach(function (col, mi) {
+      var ref = spec.ref[mi];
+      var x = m.l + mi * cw;
+      col.forEach(function (v, d) {
+        if (v === null) return;
+        var cls = ref ? relativeClass(v / ref) : "c0";
+        out.push('<rect class="' + cls + '" x="' + x.toFixed(2) + '" y="' + y(d) + '" width="' + (cw + 0.4).toFixed(2) + '" height="' + (ch + 0.4) + '"></rect>');
+      });
+    });
+    var size = Math.min(cw, ch);
+    spec.markers.forEach(function (b) {
+      var cx = m.l + (b.month + 0.5) * cw;
+      if (b.second !== null) {
+        var s = size * 0.95;
+        out.push('<rect class="second" x="' + (cx - s / 2).toFixed(2) + '" y="' + (y(b.second) + ch / 2 - s / 2).toFixed(2) + '" width="' + s.toFixed(2) + '" height="' + s.toFixed(2) + '"></rect>');
+      }
+      out.push('<circle class="best" cx="' + cx.toFixed(2) + '" cy="' + (y(b.best) + ch / 2) + '" r="' + (size * 0.36).toFixed(2) + '"></circle>');
+    });
+    out.push('<path class="domain" d="M' + m.l + ',' + m.t + 'V' + (m.t + 31 * ch) + 'H' + (m.l + cw * months.length) + '"></path>');
+    for (var d = 0; d <= 30; d += 5) {
+      out.push('<text class="tick" x="' + (m.l - 6) + '" y="' + (y(d) + ch / 2) + '" dy="0.35em" text-anchor="end">' + d + '</text>');
+    }
+    out.push('<text class="axis-title" transform="translate(11,' + (m.t + 15.5 * ch) + ') rotate(-90)" text-anchor="middle">Jours avant le départ</text>');
+    var every = Math.ceil(30 / cw);
+    months.forEach(function (date, mi) {
+      if ((months.length - 1 - mi) % every !== 0) return;
+      var x = m.l + (mi + 0.5) * cw;
+      out.push('<text class="tick" transform="translate(' + x.toFixed(2) + ',' + (m.t + 31 * ch + 8) + ') rotate(-45)" text-anchor="end" dy="0.35em">' + monthShort.format(date) + '</text>');
+    });
+    out.push('<rect class="hover" width="0" height="0" visibility="hidden"></rect>');
+
+    this.svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    this.svg.setAttribute("width", width);
+    this.svg.setAttribute("height", height);
+    this.svg.innerHTML = out.join("");
+    this.hover = this.svg.lastChild;
+    this.hideTip();
+  };
+
+  Heatmap.prototype.hideTip = function () {
+    this.tip.hidden = true;
+    if (this.hover) this.hover.setAttribute("visibility", "hidden");
+  };
+
+  Heatmap.prototype.showTip = function (evt) {
+    if (!this.spec || !this.geom) return;
+    var box = this.svg.getBoundingClientRect();
+    var scale = box.width / Number(this.svg.getAttribute("width"));
+    var px = (evt.clientX - box.left) / scale, py = (evt.clientY - box.top) / scale;
+    var g = this.geom, mi = Math.floor((px - g.m.l) / g.cw), row = Math.floor((py - g.m.t) / g.ch);
+    if (mi < 0 || mi >= months.length || row < 0 || row > 30) { this.hideTip(); return; }
+    var d = 30 - row;
+    this.hover.setAttribute("x", g.m.l + mi * g.cw);
+    this.hover.setAttribute("y", g.m.t + row * g.ch);
+    this.hover.setAttribute("width", g.cw);
+    this.hover.setAttribute("height", g.ch);
+    this.hover.setAttribute("visibility", "visible");
+
+    var tip = this.tip;
+    tip.textContent = "";
+    var head = document.createElement("strong");
+    head.textContent = monthLong.format(months[mi]) + " · " + dayLabel(d);
+    tip.appendChild(head);
+    this.spec.tip(mi, d).forEach(function (l) {
+      var s = document.createElement("span");
+      s.textContent = l;
+      tip.appendChild(s);
+    });
+    tip.hidden = false;
+    var cbox = this.container.getBoundingClientRect();
+    var tx = evt.clientX - cbox.left + 14, ty = evt.clientY - cbox.top + 14;
+    if (tx + tip.offsetWidth > cbox.width) tx = evt.clientX - cbox.left - tip.offsetWidth - 14;
+    if (tx < 0) tx = 0;
+    tip.style.left = tx + "px";
+    tip.style.top = ty + "px";
+  };
+
+  var tripChart = new Heatmap($("trip-chart"), "Probabilité de trouver une place, par mois de départ et jour avant le départ");
+  // Heatmap of a trip: probability relative to the best day of each month
+  function tripSpec(trip) {
+    var bestByMonth = {};
+    trip.best.forEach(function (b) { bestByMonth[b.month] = b; });
+    return {
+      values: trip.probability,
+      ref: months.map(function (_, mi) { return bestByMonth[mi] ? bestByMonth[mi].probability : null; }),
+      markers: trip.best,
+      tip: function (mi, d) {
+        var p = trip.probability[mi][d], b = bestByMonth[mi];
+        if (p === null) return ["Pas observé"];
+        return [pct1.format(p) + " des trains avaient une place",
+          b ? pct.format(p / b.probability) + " du meilleur jour (" + dayLabel(b.best) + ", " + pct1.format(b.probability) + ")"
+            : "Aucune place ce mois-ci"];
+      }
+    };
+  }
+
+  function memberButton(name, meta, isCurrent, onClick, extraClass) {
+    var li = document.createElement("li");
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "member" + (extraClass ? " " + extraClass : "");
+    if (isCurrent) b.setAttribute("aria-current", "true");
+    var n = document.createElement("span");
+    n.className = "member-name";
+    n.textContent = name;
+    var m = document.createElement("span");
+    m.className = "member-meta";
+    m.textContent = meta;
+    b.appendChild(n);
+    b.appendChild(m);
+    b.addEventListener("click", onClick);
+    li.appendChild(b);
+    return li;
+  }
+
+  // Picker
+  var current = null;
+  var els = { search: $("trip-search"), select: $("trip-select"), swap: $("swap"), hint: $("picker-hint") };
+  function fillSelect(query) {
+    var q = normalize(query.trim());
+    var shown = trips.filter(function (t) { return !q || normalize(t.origin + " " + t.destination).indexOf(q) !== -1; });
+    els.select.textContent = "";
+    shown.forEach(function (t) {
+      var opt = document.createElement("option");
+      opt.value = key(t);
+      opt.textContent = t.rank + ". " + tripLabel(t) + " · " + nf.format(t.available) + " places";
+      els.select.appendChild(opt);
+    });
+    els.hint.textContent = shown.length
+      ? (q ? shown.length + " trajet" + (shown.length > 1 ? "s" : "") + " sur " + trips.length + ", classés par nombre de places MAXJEUNE observées."
+           : "Trajets classés par nombre de places MAXJEUNE observées.")
+      : "Aucun trajet ne correspond. Essayez un nom de ville, par exemple Lyon.";
+    return shown;
+  }
+
+  function select(trip) {
+    current = trip;
+    if (byKey[els.select.value] !== trip) {
+      if (!Array.prototype.some.call(els.select.options, function (o) { return o.value === key(trip); })) {
+        els.search.value = "";
+        fillSelect("");
+      }
+      els.select.value = key(trip);
+    }
+    var reverse = byKey[trip.destination + "→" + trip.origin];
+    els.swap.disabled = !reverse;
+    els.swap.title = reverse ? tripLabel(reverse) : "Le trajet inverse n'est pas dans la liste";
+    try { localStorage.setItem(STORAGE_KEY, key(trip)); } catch (e) {}
+    renderTrip();
+  }
+
+  els.search.addEventListener("input", function () {
+    var shown = fillSelect(els.search.value);
+    if (!shown.length) return;
+    if (shown.indexOf(current) === -1) select(shown[0]);
+    else els.select.value = key(current);
+  });
+  els.select.addEventListener("change", function () { select(byKey[els.select.value]); });
+  els.swap.addEventListener("click", function () {
+    var reverse = byKey[current.destination + "→" + current.origin];
+    if (reverse) select(reverse);
+  });
+
+  function renderTrip() {
+    var trip = current;
+    $("chart-title").textContent = tripLabel(trip);
+
+    // Summary figures over the last 6 months with a best day
+    var recent = trip.best.slice(-6);
+    var counts = {};
+    recent.forEach(function (b) { counts[b.best] = (counts[b.best] || 0) + 1; });
+    var mode = null;
+    Object.keys(counts).forEach(function (d) {
+      d = Number(d);
+      if (mode === null || counts[d] > counts[mode] || (counts[d] === counts[mode] && d > mode)) mode = d;
+    });
+    $("best-day").textContent = mode === null ? "—" : dayLabel(mode);
+    $("best-day-note").textContent = mode === null ? "Aucune place observée"
+      : "Meilleur jour dans " + counts[mode] + " des " + recent.length + " derniers mois";
+    var mean = recent.reduce(function (s, b) { return s + b.probability; }, 0) / (recent.length || 1);
+    $("best-chance").textContent = recent.length ? pct.format(mean) : "—";
+    $("best-chance-note").textContent = "Des trains avaient une place ce jour-là (moyenne sur 6 mois)";
+    $("seats").textContent = nf.format(trip.available);
+    $("seats-note").textContent = "Rang " + trip.rank + " sur " + trips.length +
+      " · " + pct1.format(trip.available / trip.total) + " des " + nf.format(trip.total) + " observations";
+
+
+    tripChart.draw(tripSpec(trip));
+  }
+
+  /* Train groups: seat matrices (days before departure x departure dates) of train services */
+  var TR = DATA.trains;
+  var trDates = TR.dates.map(function (s) { return new Date(s + "T00:00:00"); });
+  var dayShort = new Intl.DateTimeFormat("fr-FR", { weekday: "short", day: "numeric", month: "long", year: "numeric" });
+
+  function unpack(b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return function (i) { return ((bytes[i >> 2] >> ((i & 3) * 2)) & 3) - 1; }; // -1, 0 or 1
+  }
+  function hourLabel(h) { return Math.floor(h) + " h " + String(Math.round((h % 1) * 60)).padStart(2, "0"); }
+  function serviceLabel(m) { return pretty(m.origin) + " → " + pretty(m.destination) + " · " + m.time; }
+
+  /* Heatmap of a matrix with days before departure as rows and dates as columns.
+     spec = { cls: function (dateIndex, day) -> class or null, tip: function (dateIndex, day) -> [lines] } */
+  function MatrixChart(container, label) {
+    this.container = container;
+    this.svg = document.createElementNS(SVG_NS, "svg");
+    this.svg.setAttribute("role", "img");
+    this.svg.setAttribute("aria-label", label);
+    this.tip = document.createElement("div");
+    this.tip.className = "tooltip";
+    this.tip.hidden = true;
+    container.appendChild(this.svg);
+    container.appendChild(this.tip);
+    var self = this, lastWidth = 0;
+    this.svg.addEventListener("pointermove", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerdown", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") self.hideTip(); });
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () {
+        var w = container.clientWidth;
+        if (w !== lastWidth) { lastWidth = w; if (self.spec) self.draw(self.spec); }
+      }).observe(container);
+    }
+  }
+
+  MatrixChart.prototype.draw = function (spec) {
+    this.spec = spec;
+    var width = Math.max(this.container.clientWidth, 260);
+    var m = { t: 8, r: 8, b: 40, l: 40 };
+    var n = trDates.length, cw = (width - m.l - m.r) / n, ch = width < 560 ? 8 : 10;
+    var height = m.t + 31 * ch + m.b;
+    this.geom = { m: m, cw: cw, ch: ch };
+    function y(d) { return m.t + (30 - d) * ch; }
+    var out = ['<rect class="nd" x="' + m.l + '" y="' + m.t + '" width="' + (cw * n).toFixed(2) + '" height="' + (31 * ch) + '"></rect>'];
+    // One rect per run of equal cells in a column
+    for (var j = 0; j < n; j++) {
+      var x = (m.l + j * cw).toFixed(2), w = (cw + 0.3).toFixed(2), run = null, top = 0;
+      for (var d = 30; d >= -1; d--) {
+        var c = d >= 0 ? spec.cls(j, d) : undefined;
+        if (c !== run) {
+          if (run) out.push('<rect class="' + run + '" x="' + x + '" y="' + y(top) + '" width="' + w + '" height="' + ((top - d) * ch + 0.3) + '"></rect>');
+          run = c; top = d;
+        }
+      }
+    }
+    out.push('<path class="domain" d="M' + m.l + ',' + m.t + 'V' + (m.t + 31 * ch) + 'H' + (m.l + cw * n) + '"></path>');
+    for (var t = 0; t <= 30; t += 5) {
+      out.push('<text class="tick" x="' + (m.l - 6) + '" y="' + (y(t) + ch / 2) + '" dy="0.35em" text-anchor="end">' + t + '</text>');
+    }
+    out.push('<text class="axis-title" transform="translate(11,' + (m.t + 15.5 * ch) + ') rotate(-90)" text-anchor="middle">Jours avant le départ</text>');
+    var every = width < 560 ? 2 : 1;
+    trDates.forEach(function (date, j) {
+      if (date.getDate() !== 1 || date.getMonth() % every !== 0) return;
+      var xx = m.l + j * cw;
+      out.push('<line class="domain" x1="' + xx.toFixed(1) + '" x2="' + xx.toFixed(1) + '" y1="' + (m.t + 31 * ch) + '" y2="' + (m.t + 31 * ch + 4) + '"></line>');
+      out.push('<text class="tick" x="' + (xx + 2).toFixed(1) + '" y="' + (m.t + 31 * ch + 16) + '">' + monthShort.format(date) + '</text>');
+    });
+    out.push('<text class="axis-title" x="' + (m.l + cw * n / 2) + '" y="' + (height - 4) + '" text-anchor="middle">Date de départ</text>');
+    out.push('<rect class="hover" width="0" height="0" visibility="hidden"></rect>');
+    this.svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    this.svg.setAttribute("width", width);
+    this.svg.setAttribute("height", height);
+    this.svg.innerHTML = out.join("");
+    this.hover = this.svg.lastChild;
+    this.hideTip();
+  };
+  MatrixChart.prototype.hideTip = Heatmap.prototype.hideTip;
+  MatrixChart.prototype.showTip = function (evt) {
+    if (!this.spec || !this.geom) return;
+    var box = this.svg.getBoundingClientRect(), scale = box.width / Number(this.svg.getAttribute("width"));
+    var g = this.geom, px = (evt.clientX - box.left) / scale, py = (evt.clientY - box.top) / scale;
+    var j = Math.floor((px - g.m.l) / g.cw), row = Math.floor((py - g.m.t) / g.ch);
+    if (j < 0 || j >= trDates.length || row < 0 || row > 30) { this.hideTip(); return; }
+    var d = 30 - row;
+    this.hover.setAttribute("x", g.m.l + j * g.cw);
+    this.hover.setAttribute("y", g.m.t + row * g.ch);
+    this.hover.setAttribute("width", Math.max(g.cw, 2));
+    this.hover.setAttribute("height", g.ch);
+    this.hover.setAttribute("visibility", "visible");
+    var tip = this.tip;
+    tip.textContent = "";
+    var head = document.createElement("strong");
+    head.textContent = dayShort.format(trDates[j]) + " · " + dayLabel(d);
+    tip.appendChild(head);
+    this.spec.tip(j, d).forEach(function (l) { var s = document.createElement("span"); s.textContent = l; tip.appendChild(s); });
+    tip.hidden = false;
+    var cbox = this.container.getBoundingClientRect();
+    var tx = evt.clientX - cbox.left + 14, ty = evt.clientY - cbox.top + 14;
+    if (tx + tip.offsetWidth > cbox.width) tx = evt.clientX - cbox.left - tip.offsetWidth - 14;
+    if (tx < 0) tx = 0;
+    tip.style.left = tx + "px";
+    tip.style.top = ty + "px";
+  };
+
+  /* Map of a group's lines: one segment per pair of successive stops (straight, not the track),
+     its width proportional to the number of the group's trains going through it */
+  var MAP = TR.map;
+  var COS_LAT = Math.cos(46.5 * Math.PI / 180);
+  var mapBounds = (function () {
+    var b = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
+    function add(lon, lat) {
+      var x = lon * COS_LAT, y = -lat;
+      b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x); b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
+    }
+    MAP.outline.forEach(function (ring) { ring.forEach(function (p) { add(p[0], p[1]); }); });
+    MAP.groups.forEach(function (sections) {
+      sections.forEach(function (s) { add(MAP.stations[s[0]][1], MAP.stations[s[0]][2]); add(MAP.stations[s[1]][1], MAP.stations[s[1]][2]); });
+    });
+    return b;
+  })();
+  function niceCount(v) {
+    var p = Math.pow(10, Math.floor(Math.log10(v)));
+    return Math.max(1, Math.floor(v / p) * p);
+  }
+
+  function RouteMap(container, label) {
+    this.container = container;
+    this.legend = document.createElement("div");
+    this.legend.className = "legend";
+    this.svg = document.createElementNS(SVG_NS, "svg");
+    this.svg.setAttribute("role", "img");
+    this.svg.setAttribute("aria-label", label);
+    this.tip = document.createElement("div");
+    this.tip.className = "tooltip";
+    this.tip.hidden = true;
+    container.appendChild(this.legend);
+    container.appendChild(this.svg);
+    container.appendChild(this.tip);
+    this.sections = null;
+    var self = this, lastWidth = 0;
+    this.svg.addEventListener("pointermove", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerdown", function (e) { self.showTip(e); });
+    this.svg.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") self.hideTip(); });
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () {
+        var w = container.clientWidth;
+        if (w !== lastWidth) { lastWidth = w; if (self.sections) self.draw(self.sections, self.total); }
+      }).observe(container);
+    }
+  }
+
+  RouteMap.prototype.draw = function (sections, total) {
+    this.sections = sections;
+    this.total = total;
+    var width = Math.max(this.container.clientWidth, 260), pad = 10;
+    var bw = mapBounds.x1 - mapBounds.x0, bh = mapBounds.y1 - mapBounds.y0;
+    var k = Math.min((width - 2 * pad) / bw, (680 - 2 * pad) / bh);
+    var height = Math.round(bh * k + 2 * pad), ox = (width - bw * k) / 2;
+    function project(lon, lat) { return [ox + (lon * COS_LAT - mapBounds.x0) * k, pad + (-lat - mapBounds.y0) * k]; }
+
+    var maxCount = sections.reduce(function (m, s) { return Math.max(m, s[2]); }, 1);
+    var maxWidth = Math.max(6, Math.min(16, width / 40));
+    function lineWidth(n) { return Math.max(0.5, maxWidth * n / maxCount); }
+
+    var out = [];
+    MAP.outline.forEach(function (ring) {
+      out.push('<path class="land" d="M' + ring.map(function (p) { var q = project(p[0], p[1]); return q[0].toFixed(1) + "," + q[1].toFixed(1); }).join("L") + 'Z"></path>');
+    });
+    // Thickest first, so that thin lines stay visible on top of them
+    var segs = sections.slice().sort(function (a, b) { return b[2] - a[2]; }).map(function (s) {
+      var a = MAP.stations[s[0]], b = MAP.stations[s[1]], p = project(a[1], a[2]), q = project(b[1], b[2]);
+      return { s: s, x1: p[0], y1: p[1], x2: q[0], y2: q[1], w: lineWidth(s[2]) };
+    });
+    segs.forEach(function (g) {
+      out.push('<line class="route" x1="' + g.x1.toFixed(1) + '" y1="' + g.y1.toFixed(1) + '" x2="' + g.x2.toFixed(1) + '" y2="' + g.y2.toFixed(1) +
+        '" stroke-width="' + g.w.toFixed(2) + '"></line>');
+    });
+    out.push('<line class="route-hover" visibility="hidden"></line>');
+
+    // Stations: a dot for each stop, names of the busiest ones (one per city name)
+    var weight = {};
+    sections.forEach(function (s) { weight[s[0]] = (weight[s[0]] || 0) + s[2]; weight[s[1]] = (weight[s[1]] || 0) + s[2]; });
+    var ids = Object.keys(weight).map(Number).sort(function (a, b) { return weight[b] - weight[a]; });
+    ids.forEach(function (i) {
+      var p = project(MAP.stations[i][1], MAP.stations[i][2]);
+      out.push('<circle class="station-minor" cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="1.6"></circle>');
+    });
+    // Stations of one city (the stations of Paris) add up, the label goes on the busiest one
+    var cities = {};
+    ids.forEach(function (i) {
+      var name = pretty(MAP.stations[i][0]);
+      if (!cities[name]) cities[name] = { name: name, station: i, weight: 0 };
+      cities[name].weight += weight[i];
+    });
+    var placed = [];
+    Object.keys(cities).map(function (n) { return cities[n]; }).sort(function (a, b) { return b.weight - a.weight; }).forEach(function (c) {
+      if (placed.length >= (width < 560 ? 6 : 10)) return;
+      var name = c.name, p = project(MAP.stations[c.station][1], MAP.stations[c.station][2]);
+      var w = name.length * 6.2, right = p[0] + 6 + w <= width;
+      var box = { x0: right ? p[0] + 4 : p[0] - 6 - w, x1: right ? p[0] + 6 + w : p[0] - 4, y0: p[1] - 8, y1: p[1] + 8 };
+      if (placed.some(function (o) { return box.x0 < o.x1 && box.x1 > o.x0 && box.y0 < o.y1 && box.y1 > o.y0; })) return;
+      placed.push(box);
+      out.push('<circle class="station" cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="3"></circle>');
+      out.push('<text class="station-label" x="' + (right ? p[0] + 6 : p[0] - 6).toFixed(1) + '" y="' + p[1].toFixed(1) + '" dy="0.35em" text-anchor="' +
+        (right ? "start" : "end") + '">' + name.replace(/&/g, "&amp;").replace(/</g, "&lt;") + '</text>');
+    });
+
+    this.svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    this.svg.setAttribute("width", width);
+    this.svg.setAttribute("height", height);
+    this.svg.innerHTML = out.join("");
+    this.hover = this.svg.querySelector(".route-hover");
+    this.segs = segs;
+    this.hideTip();
+
+    var values = [niceCount(maxCount), niceCount(maxCount / 4), niceCount(maxCount / 20)].filter(function (v, i, a) { return a.indexOf(v) === i; });
+    this.legend.innerHTML = '<span>Épaisseur : nombre de trains du groupe par tronçon</span>' + values.map(function (v) {
+      var w = lineWidth(v);
+      return '<span class="legend-item"><svg width="30" height="18" aria-hidden="true"><line class="route" x1="' + (2 + w / 2) + '" x2="' + (28 - w / 2) +
+        '" y1="9" y2="9" stroke-width="' + w.toFixed(2) + '"></line></svg>' + nf.format(v) + '</span>';
+    }).join("");
+  };
+  RouteMap.prototype.hideTip = function () {
+    this.tip.hidden = true;
+    if (this.hover) this.hover.setAttribute("visibility", "hidden");
+  };
+  RouteMap.prototype.showTip = function (evt) {
+    if (!this.segs) return;
+    var box = this.svg.getBoundingClientRect(), scale = box.width / Number(this.svg.getAttribute("width"));
+    var px = (evt.clientX - box.left) / scale, py = (evt.clientY - box.top) / scale;
+    var best = null, bestGap = Infinity;
+    this.segs.forEach(function (g) {
+      var dx = g.x2 - g.x1, dy = g.y2 - g.y1, len2 = dx * dx + dy * dy;
+      var t = len2 > 0 ? Math.max(0, Math.min(1, ((px - g.x1) * dx + (py - g.y1) * dy) / len2)) : 0;
+      var gap = Math.hypot(px - g.x1 - t * dx, py - g.y1 - t * dy) - g.w / 2;
+      if (gap < bestGap) { bestGap = gap; best = g; }
+    });
+    if (!best || bestGap > 6) { this.hideTip(); return; }
+    var h = this.hover;
+    h.setAttribute("x1", best.x1); h.setAttribute("y1", best.y1); h.setAttribute("x2", best.x2); h.setAttribute("y2", best.y2);
+    h.setAttribute("stroke-width", Math.max(best.w, 2.5));
+    h.setAttribute("visibility", "visible");
+    var tip = this.tip, s = best.s;
+    tip.textContent = "";
+    var head = document.createElement("strong");
+    head.textContent = pretty(MAP.stations[s[0]][0]) + " – " + pretty(MAP.stations[s[1]][0]);
+    tip.appendChild(head);
+    [nf.format(s[2]) + " trains du groupe passent par ce tronçon", pct1.format(s[2] / this.total) + " des trains du groupe"].forEach(function (l) {
+      var span = document.createElement("span"); span.textContent = l; tip.appendChild(span);
+    });
+    tip.hidden = false;
+    var cbox = this.container.getBoundingClientRect();
+    var tx = evt.clientX - cbox.left + 14, ty = evt.clientY - cbox.top + 14;
+    if (tx + tip.offsetWidth > cbox.width) tx = evt.clientX - cbox.left - tip.offsetWidth - 14;
+    if (tx < 0) tx = 0;
+    tip.style.left = tx + "px";
+    tip.style.top = ty + "px";
+  };
+
+  var trainChart = new MatrixChart($("train-chart"), "Matrice de places : jours avant le départ en lignes, dates de départ en colonnes");
+  var trainTabs = $("train-tabs");
+  var trainMap = new RouteMap($("train-map"), "Carte des lignes du groupe : épaisseur proportionnelle au nombre de trains par tronçon");
+  var currentTrainGroup = 0, currentTrain = null;
+  $("trains-sub").textContent = "Un train est un départ régulier : une origine, une destination et une heure de départ. Sa matrice a une ligne par " +
+    "nombre de jours avant le départ et une colonne par date où il a été proposé ; une case vaut 1 s'il restait une place MAXJEUNE ce jour-là " +
+    "(trains couplés et voitures réunis). Les " + nf.format(TR.services) + " trains proposés au moins " + TR.min_dates +
+    " jours depuis mars 2026 sont regroupés. Chaque matrice est vue comme un échantillon de courbes de réservation (ses colonnes), " +
+    "résumées par " + TR.curve_types.length + " courbes typiques ; deux trains sont proches quand leurs colonnes se répartissent de la même façon " +
+    "entre ces courbes (distance de Hellinger), quelles que soient les dates où ils circulent. Le nombre de courbes et de groupes est la " +
+    "combinaison la plus stable (au moins 3 groupes) quand on rééchantillonne les dates de chaque train.";
+
+  TR.groups.forEach(function (g, i) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "group-tab";
+    b.id = "train-tab-" + i;
+    b.setAttribute("aria-pressed", "false");
+    b.textContent = groupName(i) + " ";
+    var count = document.createElement("span");
+    count.className = "count";
+    count.textContent = "· " + nf.format(g.size) + " trains";
+    b.appendChild(count);
+    b.addEventListener("click", function () { currentTrainGroup = i; currentTrain = null; renderTrains(); });
+    trainTabs.appendChild(b);
+  });
+  $("train-reset").addEventListener("click", function () { currentTrain = null; renderTrains(); });
+
+  function legendHTML(items) {
+    return items.map(function (it) {
+      return '<span class="legend-item"><svg width="14" height="10" aria-hidden="true"><rect class="' + it[0] + '" width="14" height="10"></rect></svg>' + it[1] + '</span>';
+    }).join("");
+  }
+
+  function curveSVG(curve) {
+    var cell = 4, out = ['<svg width="14" height="' + (curve.length * cell) + '" aria-hidden="true">'];
+    for (var d = curve.length - 1; d >= 0; d--) {
+      var p = curve[d], cls = "c" + Math.min(5, Math.floor(p * 6));
+      out.push('<rect class="' + cls + '" x="0" y="' + ((curve.length - 1 - d) * cell) + '" width="14" height="' + cell + '"></rect>');
+    }
+    return out.join("") + '</svg>';
+  }
+
+  function renderTrains() {
+    var g = TR.groups[currentTrainGroup], t = currentTrain;
+    Array.prototype.forEach.call(trainTabs.children, function (b, i) { b.setAttribute("aria-pressed", String(i === currentTrainGroup)); });
+    $("train-reset").hidden = !t;
+    $("train-chart").hidden = !t;
+    $("train-map").hidden = !!t;
+    $("train-size").textContent = nf.format(g.size);
+    $("train-seats").textContent = pct.format(g.seat_share);
+    $("train-hour").textContent = hourLabel(g.median_hour);
+    $("train-trips").textContent = "Trajets les plus fréquents du groupe : " + g.top_trips.map(function (x) {
+      return pretty(x[0]) + " → " + pretty(x[1]) + " (" + x[2] + " trains)";
+    }).join(" ; ") + ".";
+
+    if (t) {
+      var cell = unpack(t.matrix);
+      $("train-title").textContent = serviceLabel(t);
+      $("train-view-sub").textContent = "Matrice du train : proposé " + t.dates + " jours, place disponible dans " + pct.format(t.seat_share) +
+        " des cases, écart au centre du groupe " + dec2.format(t.distance) + " (distance de Hellinger, de 0 à 1).";
+      $("train-legend").innerHTML = legendHTML([["c4", "Place MAXJEUNE disponible"], ["c2", "Pas de place"], ["nd", "Pas proposé ou pas de relevé"]]);
+      trainChart.draw({
+        cls: function (j, d) { var v = cell(j * 31 + d); return v === 1 ? "c4" : v === 0 ? "c2" : null; },
+        tip: function (j, d) { var v = cell(j * 31 + d); return [v === 1 ? "Place MAXJEUNE disponible" : v === 0 ? "Pas de place" : "Pas proposé ou pas de relevé"]; }
+      });
+    } else {
+      $("train-title").textContent = groupName(currentTrainGroup) + " : lignes de " + nf.format(g.size) + " trains";
+      $("train-view-sub").textContent = "Chaque trait relie deux arrêts successifs des trains du groupe (en ligne droite, pas le tracé des voies ; " +
+        "seuls les arrêts où MAXJEUNE est proposé sont connus). Son épaisseur est proportionnelle au nombre de trains du groupe qui passent par ce tronçon. " +
+        "Choisissez un train dans la liste pour voir sa matrice de places.";
+      $("train-legend").textContent = "";
+      trainMap.draw(MAP.groups[currentTrainGroup], g.size);
+    }
+
+    var order = g.curve_shares.map(function (_, i) { return i; }).sort(function (a, b) { return g.curve_shares[b] - g.curve_shares[a]; }).slice(0, 8);
+    var strip = $("train-curves");
+    strip.textContent = "";
+    order.forEach(function (i) {
+      var item = document.createElement("div");
+      item.className = "curve";
+      item.innerHTML = curveSVG(TR.curve_types[i]);
+      var label = document.createElement("span");
+      label.textContent = pct.format(g.curve_shares[i]);
+      item.appendChild(label);
+      item.title = "Courbe typique " + (i + 1) + " : " + pct1.format(g.curve_shares[i]) + " des colonnes du groupe";
+      strip.appendChild(item);
+    });
+
+    $("train-members-count").textContent = g.members.length + " trains les plus typiques sur " + nf.format(g.size);
+    var list = $("train-member-list");
+    list.textContent = "";
+    list.appendChild(memberButton("Carte du groupe", "toutes les lignes", t === null,
+      function () { currentTrain = null; renderTrains(); }, "centre"));
+    g.members.forEach(function (m) {
+      list.appendChild(memberButton(serviceLabel(m), m.dates + " j · " + pct.format(m.seat_share), m === t, function () {
+        currentTrain = m;
+        renderTrains();
+        var top = $("train-view").getBoundingClientRect().top;
+        if (top < 0) $("train-view").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+      }));
+    });
+  }
+  renderTrains();
+
+  var first = new Date(DATA.departures_from + "T00:00:00");
+  var last = new Date(DATA.generated + "T00:00:00");
+  $("method-window").textContent =
+    "Trajets : départs du " + dayLong.format(first) + " au " + dayLong.format(last) + ", " + trips.length +
+    " trajets avec le plus de places. Groupes de trains : départs du " + dayLong.format(trDates[0]) + " au " +
+    dayLong.format(trDates[trDates.length - 1]) + ". Page générée par uv run main.py best-time-page.";
+
+  // Start on the remembered trip, or the trip with the most seats
+  fillSelect("");
+  var saved = null;
+  try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  select(byKey[saved] || trips[0]);
+})();
+</script>
