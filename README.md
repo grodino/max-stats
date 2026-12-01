@@ -21,6 +21,10 @@ Les données sont produites par la SNCF, la licence est indiquée sur la [page](
 Vous en faites ce que vous voulez.
 
 ## Nettoyage & conventions
+- Un *trajet* ([`TRIP`](max_stats/utils.py#L30)) est identifié par la clef `(origine_iata, destination_iata, date, heure_depart)`. Une fois réunies les lignes des différentes voitures et des trains couplés (plusieurs `train_no`), le trajet a une place MAXJEUNE si l'une de ses lignes en a une.
+- Un *service*  ([`SERVICE`](max_stats/utils.py#L31)) est identifié par la clef `(origine_iata, destination_iata, jour de la semaine, heure_depart)`
+- Une *liaison* ([`LEG`](max_stats/utils.py#L32)) est identifiée par la clef `(origine_iata, destination_iata)`.
+
 Un certain nombre de lignes concernent des trains vers l'étranger ou des autocars, d'autres sont mises à jour au cours du mois précédent leur départ et d'autres n'ont tout simplement pas de nom d'origine/destination. Toutes ces lignes sont filtrées (`scope_filters`) avec les critères suivants :
 ```python
 pl.col(name) != "TBD",
@@ -28,10 +32,6 @@ pl.col(name) != "",
 pl.col(axe) != "AUTOCAR SNCF",
 pl.col(axe) != "INTERNATIONAL",
 ``` 
-
-- Un *trajet* ([`TRIP`](max_stats/utils.py#L30)) est identifié par la clef `(origine_iata, destination_iata, date, heure_depart)`. Une fois réunies les lignes des différentes voitures et des trains couplés (plusieurs `train_no`), le trajet a une place MAXJEUNE si l'une de ses lignes en a une.
-- Un *service*  ([`SERVICE`](max_stats/utils.py#L31)) est identifié par la clef `(origine_iata, destination_iata, jour de la semaine, heure_depart)`
-- Une *liaison* ([`LEG`](max_stats/utils.py#L32)) est identifiée par la clef `(origine_iata, destination_iata)`.
 
 ## TODO
 
