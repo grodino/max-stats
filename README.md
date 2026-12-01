@@ -8,17 +8,6 @@ Ce jeu de données archive **<span id="n_requested_days">791</span> jours** de r
 
 ![Graphique du nombre de trajets disponibles en MAXJEUNE en fonction de la date de réservation, et carte du réseau parcouru par ces trajets (épaisseur selon le logarithme du nombre de circulations sur chaque voie)](assets/n_available_trips.svg)
 
-## Rapport interactif
-
-Le [rapport MAXJEUNE](https://grodino.github.io/max-stats/) présente les meilleurs jours pour réserver par liaison et les groupes de services. GitHub Pages redirige cette adresse vers le domaine `godinot.xyz`.
-Pour le régénérer, lancer `uv run main.py download-aux` si les données auxiliaires sont absentes, puis exécuter la commande suivante.
-
-```bash
-uv run main.py best-time-page
-```
-
-Créer un commit avec `assets/best_time_page.html` et pousser la modification sur `main` pour déclencher la publication. La source de publication dans **Paramètres → Pages** est **GitHub Actions**.
-
 ## Format
 
 Les données sont téléchargées au format csv, transformées au format parquet, puis enregistrées dans le dossier `data/maxjeune`.
@@ -51,4 +40,4 @@ pl.col(axe) != "INTERNATIONAL",
 - [x] Ajouter les anciennes données dans le dépot
 - [ ] Ajouter un calcul de différences avec le jour précédent dans `download-maxjeune` pour que la CI échoue si on retélécharge les mêmes données
 - [x] Automatiquement mettre à jour le readme avec le nombre de jours scrapés et le nombre de jours maquants
-- [ ] Automatiquement mettre à jour le readme avec un graphe qui indique le nombre de trajets disponibles dans les 30 prochains jours pour chaque jour de requête (si facile, sous forme de carte animée ?).
+- [x] Automatiquement mettre à jour le readme avec un graphe qui indique le nombre de trajets disponibles dans les 30 prochains jours pour chaque jour de requête.
