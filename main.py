@@ -1585,7 +1585,7 @@ def best_time_page(
     curve_types: int = typer.Option(TRAIN_CURVE_TYPES, help="Number of typical booking curves."),
     groups: int = typer.Option(TRAIN_GROUPS, help="Number of groups of train services."),
     seed: int = typer.Option(0, help="Random seed."),
-    output: Path = typer.Option(GENERATED_FOLDER / "best_time_page.html", help="HTML page to write."),
+    output: Path = typer.Option(Path("assets/best_time_page.html"), help="HTML page to write."),
 ):
     """Interactive page with two sections: "Quand réserver sur votre
     trajet ?" (pick one of the ``n_trips`` trips with the most seats, see
