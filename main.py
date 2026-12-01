@@ -10,16 +10,16 @@ import polars as pl
 import altair as alt
 
 from max_stats.cluster import (
-    TRAIN_CURVE_TYPES,
-    TRAIN_GROUPS,
+    SERVICE_CURVE_TYPES,
+    SERVICE_GROUPS,
     choose_k,
-    choose_train_clusters,
-    cluster_trip_data,
-    fit_train_clusters,
-    train_cluster_input,
-    train_cluster_page_data,
-    train_route_map,
-    trip_embeddings,
+    choose_service_clusters,
+    cluster_leg_data,
+    fit_service_clusters,
+    leg_embeddings,
+    service_cluster_input,
+    service_cluster_page_data,
+    service_route_map,
 )
 from max_stats.utils import (
     BOOKING_DAY,
@@ -28,9 +28,12 @@ from max_stats.utils import (
     IATA_MATCH,
     MAXJEUNE_FOLDER,
     PEAK_FROM,
+    RUN,
+    TRIP,
     holiday_peak_days,
+    scope_filters,
     station_coordinates,
-    trip_filters,
+    station_names,
 )
 
 MAXJEUNE_DATA_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/tgvmax/exports/csv"
@@ -40,14 +43,6 @@ FRANCE_GEOJSON_URL = "https://raw.githubusercontent.com/gregoiredavid/france-geo
 # Shape and maximum speed of each section of the French rail network (SNCF Réseau)
 RAIL_LINES_URL = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/vitesse-maximale-nominale-sur-ligne/exports/geojson"
 SCHEMA = {"date": pl.Date, "request_date": pl.Datetime}
-TRAIN = [
-    "date",
-    "train_no",
-    "origine_iata",
-    "destination_iata",
-    "heure_depart",
-    "heure_arrivee",
-]
 REQUEST_DAY = pl.col("request_date").dt.date()
 # Departure and arrival times are "HH:MM" strings in the raw CSV files
 PARSE_TIMES = pl.col("heure_depart", "heure_arrivee").str.to_time("%H:%M")
@@ -134,19 +129,20 @@ def matplotlib_style() -> dict:
     }
 
 
-def scan_files(apply_trip_filters: bool = False) -> pl.LazyFrame:
-    """Read and parse all Max Jeune CSV files. Optionally apply filters."""
+def scan_files(apply_scope_filters: bool = False) -> pl.LazyFrame:
+    """Read and parse all Max Jeune CSV files, one row per carriage and
+    train number (not merged into trips). Optionally apply filters."""
 
     data = pl.scan_parquet(
         MAXJEUNE_FOLDER / "*.parquet", include_file_paths="file_path"
     ).with_columns(
         has_seat=HAS_SEAT,
-        days_to_trip=(pl.col("date") - pl.col("request_date")).dt.total_days(),
+        days_before=(pl.col("date") - pl.col("request_date")).dt.total_days(),
     )
 
-    if apply_trip_filters:
+    if apply_scope_filters:
         data = data.filter(
-            *trip_filters(name="origine"), *trip_filters(name="destination")
+            *scope_filters(name="origine"), *scope_filters(name="destination")
         )
 
     return data
@@ -230,17 +226,29 @@ README_PLOT = {"width": 300, "height": 220}
 README_MAP = {"width": 320, "height": 320}
 
 
-def plot_n_trains_availability() -> alt.Chart:
-    """Plot the number of available trips in the next 30 days at each request date"""
+def plot_n_trips_availability() -> alt.Chart:
+    """Plot the number of trips (``TRIP``, rows of a trip merged) with a
+    MAXJEUNE seat, and in total, in the next 30 days at each request date.
 
-    # Create the chart
+    Files are processed one at a time: grouping the rows of the whole
+    history by trip does not fit in the memory of the CI runner.
+    """
+
+    def snapshot_counts(file: Path) -> pl.DataFrame:
+        return (
+            pl.scan_parquet(file)
+            .filter(*scope_filters(name="origine"), *scope_filters(name="destination"))
+            .group_by("request_date", *TRIP)
+            .agg(has_seat=HAS_SEAT.any())
+            .group_by("request_date")
+            .agg(disponible=pl.col("has_seat").sum(), total=pl.len())
+            .collect()
+        )
+
     n_available_trips = (
-        scan_files(apply_trip_filters=True)
-        .group_by("request_date")
-        .agg(disponible=pl.col("has_seat").sum(), total=pl.len())
+        pl.concat(snapshot_counts(f) for f in sorted(MAXJEUNE_FOLDER.glob("*.parquet")))
         .unpivot(on=["disponible", "total"], index="request_date")
         .sort("variable", "request_date")
-        .collect(engine="streaming")
     )
 
     alt.renderers.enable("browser")
@@ -295,30 +303,31 @@ def minutes_of_day(column: str) -> pl.Expr:
 
 
 def rail_network_segments() -> pl.DataFrame:
-    """Number of trains running between each pair of consecutive stops.
+    """Number of runs (``RUN``: train number and date, "circulations")
+    between each pair of consecutive stops.
 
-    The dataset lists origin/destination pairs sold on a train, not its route,
-    and not every pair is sold (e.g. night trains only sell trips to Paris
-    from their southern stops). The route of a train is rebuilt from the
-    times of all its stops: departure time at an origin, arrival time at a
-    destination, counted from the departure of its longest trip (the first
-    stop) so that trains running past midnight are ordered correctly.
-    Segments are undirected (``station_a`` < ``station_b``) and ``trains``
-    counts distinct (``date``, ``train_no``) over all the snapshots. Filtered
-    trips (``trip_filters``) are dropped.
+    The dataset lists the legs sold on a run, not its route, and not every
+    leg is sold (e.g. night trains only sell legs to Paris from their
+    southern stops). The route of a run is rebuilt from the times of all its
+    stops: departure time at an origin, arrival time at a destination,
+    counted from the departure of its longest leg (the first stop) so that
+    runs past midnight are ordered correctly. Segments are undirected
+    (``station_a`` < ``station_b``) and ``runs`` counts distinct runs over
+    all the snapshots. Rows outside the scope (``scope_filters``) are
+    dropped.
 
-    Files are processed one at a time: the unique legs of the whole history do
-    not fit in the memory of the CI runner.
+    Files are processed one at a time: the unique rows of the whole history
+    do not fit in the memory of the CI runner.
     """
-    train = ["date", "train_no"]
+    run = RUN
     day = 24 * 60
 
     def file_segments(file: Path) -> pl.DataFrame:
-        legs = (
+        rows = (
             pl.scan_parquet(file)
-            .filter(*trip_filters(name="origine"), *trip_filters(name="destination"))
+            .filter(*scope_filters(name="origine"), *scope_filters(name="destination"))
             .select(
-                *train,
+                *run,
                 "origine_iata",
                 "destination_iata",
                 departure=minutes_of_day("heure_depart"),
@@ -328,23 +337,23 @@ def rail_network_segments() -> pl.DataFrame:
                 start=pl.col("departure")
                 .sort_by((pl.col("arrival") - pl.col("departure")) % day)
                 .last()
-                .over(train)
+                .over(run)
             )
         )
         stops = pl.concat(
             [
-                legs.select(*train, "start", station="origine_iata", time="departure"),
-                legs.select(*train, "start", station="destination_iata", time="arrival"),
+                rows.select(*run, "start", station="origine_iata", time="departure"),
+                rows.select(*run, "start", station="destination_iata", time="arrival"),
             ]
         )
         return (
-            stops.group_by(*train, "station")
+            stops.group_by(*run, "station")
             .agg(offset=((pl.col("time") - pl.col("start")) % day).min())
-            .sort(*train, "offset", "station")
-            .with_columns(next_stop=pl.col("station").shift(-1).over(train))
+            .sort(*run, "offset", "station")
+            .with_columns(next_stop=pl.col("station").shift(-1).over(run))
             .drop_nulls("next_stop")
             .select(
-                *train,
+                *run,
                 station_a=pl.min_horizontal("station", "next_stop"),
                 station_b=pl.max_horizontal("station", "next_stop"),
             )
@@ -352,7 +361,7 @@ def rail_network_segments() -> pl.DataFrame:
             .collect()
         )
 
-    # The same train is listed in ~30 snapshots: deduplicate along the way
+    # The same run is listed in ~30 snapshots: deduplicate along the way
     segments = pl.DataFrame()
     batch = []
     files = sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
@@ -362,7 +371,7 @@ def rail_network_segments() -> pl.DataFrame:
             segments = pl.concat([segments, *batch], how="diagonal").unique()
             batch = []
 
-    return segments.group_by("station_a", "station_b").agg(trains=pl.len())
+    return segments.group_by("station_a", "station_b").agg(runs=pl.len())
 
 
 def to_km(lonlat):
@@ -427,10 +436,10 @@ def rail_graph(max_junction_gap_km: float = 0.5):
 def route_segments(segments: pl.DataFrame, max_snap_km: float = 3.0) -> list[dict]:
     """Route each segment between consecutive stops along the rail tracks.
 
-    ``segments`` has ``station_a``, ``station_b``, ``trains`` and the
+    ``segments`` has ``station_a``, ``station_b``, ``runs`` and the
     coordinates of both stations. Each segment follows the fastest path
-    between the tracks nearest to its stations, and its trains are added to
-    each piece of track on that path: trains sharing tracks add up instead of
+    between the tracks nearest to its stations, and its runs are added to
+    each piece of track on that path: runs sharing tracks add up instead of
     being drawn as parallel lines.
 
     Some stations are farther than ``max_snap_km`` from the tracks: abroad,
@@ -438,9 +447,9 @@ def route_segments(segments: pl.DataFrame, max_snap_km: float = 3.0) -> list[dic
     A straight line joins them to their nearest track. Segments with both
     stations off the tracks, or that cannot be routed, are straight lines.
 
-    Returns GeoJSON ``LineString`` features with a ``trains`` property, one
+    Returns GeoJSON ``LineString`` features with a ``runs`` property, one
     for each stretch of track (or straight line) with the same number of
-    trains.
+    runs.
     """
     import numpy as np
     from scipy.sparse import coo_array
@@ -460,15 +469,15 @@ def route_segments(segments: pl.DataFrame, max_snap_km: float = 3.0) -> list[dic
     on_tracks = snap_distance.reshape(-1, 2) <= max_snap_km
     routed = on_tracks.any(axis=1)
 
-    track_trains: dict[tuple[int, int], int] = {}
-    # Straight lines, as ((lon, lat), (lon, lat)) -> trains
-    straight_trains: dict[tuple, int] = {}
+    track_runs: dict[tuple[int, int], int] = {}
+    # Straight lines, as ((lon, lat), (lon, lat)) -> runs
+    straight_runs: dict[tuple, int] = {}
 
-    def add_straight(start, end, trains):
+    def add_straight(start, end, runs):
         line = tuple(sorted([tuple(np.round(start, 4)), tuple(np.round(end, 4))]))
-        straight_trains[line] = straight_trains.get(line, 0) + trains
+        straight_runs[line] = straight_runs.get(line, 0) + runs
 
-    trains = segments["trains"].to_list()
+    runs = segments["runs"].to_list()
     sources = np.unique(snap[routed, 0])
     for chunk in np.array_split(sources, max(1, len(sources) // 50)):
         _, predecessors = dijkstra(
@@ -483,43 +492,43 @@ def route_segments(segments: pl.DataFrame, max_snap_km: float = 3.0) -> list[dic
                 continue
             while node != source:
                 edge = (min(node, previous[node]), max(node, previous[node]))
-                track_trains[edge] = track_trains.get(edge, 0) + trains[i]
+                track_runs[edge] = track_runs.get(edge, 0) + runs[i]
                 node = previous[node]
             for end in np.flatnonzero(~on_tracks[i]):
-                add_straight(stations[i, end], lonlat[snap[i, end]], trains[i])
+                add_straight(stations[i, end], lonlat[snap[i, end]], runs[i])
     for i in np.flatnonzero(~routed):
         print("Straight line for", *segments.row(int(i))[:2])
-        add_straight(stations[i, 0], stations[i, 1], trains[i])
+        add_straight(stations[i, 0], stations[i, 1], runs[i])
 
     straight = [
         {
             "type": "Feature",
             "geometry": {"type": "LineString", "coordinates": [list(start), list(end)]},
-            "properties": {"trains": n},
+            "properties": {"runs": n},
         }
-        for (start, end), n in straight_trains.items()
+        for (start, end), n in straight_runs.items()
     ]
-    return straight + track_stretches(track_trains, lonlat)
+    return straight + track_stretches(track_runs, lonlat)
 
 
-def track_stretches(track_trains: dict, lonlat, min_vertex_km: float = 1.0) -> list[dict]:
-    """Merge consecutive track edges with the same number of trains into
+def track_stretches(track_runs: dict, lonlat, min_vertex_km: float = 1.0) -> list[dict]:
+    """Merge consecutive track edges with the same number of runs into
     GeoJSON lines, keeping one vertex every ``min_vertex_km`` (enough for a
     map of France and keeps the SVG small)."""
     neighbors: dict[int, list[int]] = {}
-    for u, v in track_trains:
+    for u, v in track_runs:
         neighbors.setdefault(u, []).append(v)
         neighbors.setdefault(v, []).append(u)
 
-    def trains(u, v):
-        return track_trains[(min(u, v), max(u, v))]
+    def runs(u, v):
+        return track_runs[(min(u, v), max(u, v))]
 
     def continues(node, previous):
         """Next node of a stretch through ``node``, if the stretch goes on."""
         if len(neighbors[node]) != 2:
             return None
         following = next(n for n in neighbors[node] if n != previous)
-        return following if trains(previous, node) == trains(node, following) else None
+        return following if runs(previous, node) == runs(node, following) else None
 
     xy = to_km(lonlat)
     visited = set()
@@ -551,19 +560,18 @@ def track_stretches(track_trains: dict, lonlat, min_vertex_km: float = 1.0) -> l
                         "type": "LineString",
                         "coordinates": [[round(c, 4) for c in lonlat[n]] for n in kept],
                     },
-                    "properties": {"trains": trains(path[0], path[1])},
+                    "properties": {"runs": runs(path[0], path[1])},
                 }
             )
     return features
 
 
 def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
-    """Map of the rail network of all the trips in the dataset, the width of
-    each track growing with the logarithm of the number of trains running on
-    it.
+    """Map of the rail network of all the runs in the dataset, the width of
+    each track growing with the logarithm of the number of runs on it.
 
     Segments between consecutive stops are routed along the tracks (see
-    ``route_segments``). Tracks with less than ``min_share`` of the trains of
+    ``route_segments``). Tracks with less than ``min_share`` of the runs of
     the busiest one are dropped (rarely used tracks). Requires
     ``download-aux`` for station coordinates, rail lines and the France
     outline.
@@ -582,11 +590,11 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
     if len(missing) > 0:
         print("No coordinates for segments", missing.select("station_a", "station_b"))
     tracks = route_segments(segments.drop("iata").drop_nulls())
-    max_trains = max(track["properties"]["trains"] for track in tracks)
+    max_runs = max(track["properties"]["runs"] for track in tracks)
     # Thick tracks are drawn last, on top of the thin ones
     tracks = sorted(
-        (t for t in tracks if t["properties"]["trains"] >= min_share * max_trains),
-        key=lambda t: t["properties"]["trains"],
+        (t for t in tracks if t["properties"]["runs"] >= min_share * max_runs),
+        key=lambda t: t["properties"]["runs"],
     )
 
     france = json.loads((DATA_FOLDER / "france.geojson").read_text())
@@ -605,14 +613,14 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
         )
         .encode(
             strokeWidth=alt.StrokeWidth(
-                "properties.trains:Q",
-                # Width linear in log(trains), from the least to the most
+                "properties.runs:Q",
+                # Width linear in log(runs), from the least to the most
                 # used track
                 scale=alt.Scale(
-                    type="log", domain=[min_share * max_trains, max_trains], range=[0.05, 7]
+                    type="log", domain=[min_share * max_runs, max_runs], range=[0.05, 7]
                 ),
                 legend=alt.Legend(
-                    title="Trains",
+                    title="Circulations",
                     format="~s",
                     orient="top",
                     titleOrient="left",
@@ -622,7 +630,7 @@ def plot_rail_network(min_share: float = 0.01) -> alt.LayerChart:
                         m * 10**k
                         for k in range(1, 9)
                         for m in (1, 3)
-                        if min_share * max_trains <= m * 10**k <= max_trains
+                        if min_share * max_runs <= m * 10**k <= max_runs
                     ],
                 ),
             ),
@@ -651,16 +659,16 @@ def describe():
 
 @app.command()
 def plot_n_days_availability() -> alt.Chart:
-    """Plot the number of days a trip was available in the 30 days before its departure.
+    """Plot the number of rows with a MAXJEUNE seat, by departure date.
 
-    NOTE: some trips have multiple carriages, thus might be counted twice in the
-    total and available counts.
+    NOTE: rows are not merged into trips (``TRIP``): a trip with several
+    carriages or train numbers is counted several times.
     """
 
     n_available_days = (
         scan_files()
         # In case of trains with multiple carriages, we aggregate the disponibility of seats.
-        # .group_by(*TRAIN)
+        # .group_by(*TRIP)
         # .agg(
         #     disponible=pl.col("request_date").filter("has_seat").sum(),
         #     total=pl.len(),
@@ -684,13 +692,13 @@ def plot_n_days_availability() -> alt.Chart:
             n_available_days,
             width=400,
             height=200,
-            title="Historique du nombre de jours les trajets MAXJEUNE sont disponibles en moyenne",
+            title="Historique du nombre de lignes MAXJEUNE disponibles par date de départ",
         )
         .mark_line()
         .encode(
             x=alt.X(
                 "date",
-                title="Date du train",
+                title="Date du trajet",
                 axis=alt.Axis(format="%B %Y"),
             ),
             y=alt.Y("value", title="Nombre de jours"),
@@ -781,7 +789,7 @@ def update_readme():
     """
 
     plot = alt.hconcat(
-        plot_n_trains_availability(),
+        plot_n_trips_availability(),
         plot_rail_network(),
         spacing=10,
         # Center the panels vertically, axes and labels of the plot included
@@ -790,7 +798,7 @@ def update_readme():
         title=alt.Title(
             "Trajets disponibles chaque jour (MAXJEUNE et au total) "
             "et réseau parcouru par ces trajets",
-            subtitle="Carte : épaisseur selon le nombre de trains passés sur chaque voie (échelle logarithmique)",
+            subtitle="Carte : épaisseur selon le nombre de circulations passées sur chaque voie (échelle logarithmique)",
             subtitleColor=MUTED,
         ),
     )
@@ -823,9 +831,9 @@ def booking_lead_time_table(
 ) -> pl.DataFrame:
     """Probability that a MAXJEUNE seat is available, by days before departure.
 
-    One observation is one train leg (``TRAIN``) seen in one daily snapshot.
-    Duplicated rows of the same leg (several carriages) are merged: the leg has
-    a seat if any of its rows has one. Buses and international trains are
+    One observation is one trip (``TRIP``) seen in one daily snapshot.
+    The rows of the same trip (several carriages or coupled train numbers)
+    are merged: the trip has a seat if any of its rows has one. Buses and international trains are
     dropped, and so are OUIGO trains: the dataset always lists them without a
     MAXJEUNE seat (Nov. 2024 - Oct. 2026) and stopped listing them in mid-October
     2026, so it says nothing about their real availability.
@@ -846,11 +854,11 @@ def booking_lead_time_table(
     probabilities are conditional on it: ``pl.col("destination_iata")`` gives
     one curve per destination, ``pl.col("axe") == "SUD EST"`` gives one curve
     for True and one for False. The expression should be constant for a given
-    train leg (``TRAIN``), otherwise the leg is split between several values.
+    trip (``TRIP``), otherwise the trip is split between several values.
 
     ``where`` is an optional polars expression evaluated on the raw rows to
-    keep only some of them, e.g. ``trip_filter("PARIS (intramuros)", "FRBOJ")``
-    to restrict the table to one trip.
+    keep only some of them, e.g. ``leg_filter("PARIS (intramuros)", "FRBOJ")``
+    to restrict the table to one leg.
     """
     if split_periods:
         period = (
@@ -878,19 +886,19 @@ def booking_lead_time_table(
         keys.append("condition")
 
     def snapshot_counts(file: Path) -> pl.DataFrame:
-        """Available and total train legs of one daily snapshot, by ``keys``.
+        """Available and total trips of one daily snapshot, by ``keys``.
 
         Each file is one snapshot with a single ``request_date``, so
-        ``period`` and ``days_before`` are constant for a train leg and can be
+        ``period`` and ``days_before`` are constant for a trip and can be
         computed before merging its rows. Files are processed one at a time:
-        merging the legs of all snapshots in a single query needs one group
-        per leg and snapshot, which does not fit in memory.
+        merging the trips of all snapshots in a single query needs one group
+        per trip and snapshot, which does not fit in memory.
         """
         return (
             pl.scan_parquet(file)
             .filter(
-                *trip_filters(name="origine"),
-                *trip_filters(name="destination"),
+                *scope_filters(name="origine"),
+                *scope_filters(name="destination"),
                 ~pl.col("axe").str.starts_with("OUIGO"),
                 pl.lit(True) if where is None else where,
             )
@@ -900,7 +908,7 @@ def booking_lead_time_table(
                 **({} if condition is None else {"condition": condition}),
             )
             .filter(pl.col("period").is_not_null(), pl.col("days_before") >= 0)
-            .group_by(*TRAIN, *keys)
+            .group_by(*TRIP, *keys)
             .agg(has_seat=HAS_SEAT.any())
             .group_by(keys)
             .agg(available=pl.col("has_seat").sum(), total=pl.len())
@@ -911,7 +919,7 @@ def booking_lead_time_table(
         return pl.concat(counts).group_by(keys).agg(pl.col("available", "total").sum())
 
     # Sum the snapshots by batches: with a fine-grained condition (e.g. one
-    # value per trip), concatenating all of them first does not fit in memory.
+    # value per leg), concatenating all of them first does not fit in memory.
     files = sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
     counts = merge(
         [merge([snapshot_counts(f) for f in files[i : i + 50]]) for i in range(0, len(files), 50)]
@@ -919,25 +927,28 @@ def booking_lead_time_table(
     return counts.with_columns(probability=pl.col("available") / pl.col("total")).sort(keys)
 
 
-# Big stations, as hubs: hub name -> station names in the data
+# Big stations, as hubs: hub name -> station iata codes. Codes, not the
+# names of the data: some stations were renamed (Lyon St-Exupéry and
+# Montpellier St-Roch in May 2025).
 HUBS = {
-    "Paris": ["PARIS (intramuros)", "PARIS MONTPARNASSE VAUGIRARD"],
-    "Lyon": ["LYON (intramuros)", "LYON ST EXUPERY TGV."],
-    "Marseille": ["MARSEILLE ST CHARLES", "MARSEILLE BLANCARDE"],
-    "Lille": ["LILLE (intramuros)"],
-    "Bordeaux": ["BORDEAUX ST JEAN"],
-    "Rennes": ["RENNES"],
-    "Nantes": ["NANTES"],
-    "Toulouse": ["TOULOUSE MATABIAU"],
-    "Strasbourg": ["STRASBOURG"],
-    "Montpellier": ["MONTPELLIER SAINT ROCH", "MONTPELLIER SUD DE FRANCE"],
+    # Austerlitz, Bercy, Gare de Lyon, Montparnasse, Nord, Est, Vaugirard
+    "Paris": ["FRPAZ", "FRPBE", "FRPLY", "FRPMO", "FRPNO", "FRPST", "FRMPV"],
+    "Lyon": ["FRLPD", "FRLPE", "FRJDQ"],  # Part-Dieu, Perrache, St-Exupéry
+    "Marseille": ["FRMSC", "FRMBC"],  # St-Charles, Blancarde
+    "Lille": ["FRADJ", "FRLLE"],  # Flandres, Europe
+    "Bordeaux": ["FRBOJ"],
+    "Rennes": ["FRRNS"],
+    "Nantes": ["FRNTE"],
+    "Toulouse": ["FRXYT"],
+    "Strasbourg": ["FRAEG"],
+    "Montpellier": ["FRMPL", "FRSUF"],  # St-Roch, Sud de France
 }
 PERIODS = {"2026": "Départs depuis mars 2026", "2025": "Départs en 2025"}
 AFFLUENCE = ["Hors forte affluence", "Forte affluence"]
 
 
 def affluence() -> pl.Expr:
-    """``AFFLUENCE`` label of a train leg, from its departure date and time."""
+    """``AFFLUENCE`` label of a trip, from its departure date and time."""
     peak_day = pl.col("date").dt.weekday().is_in([5, 7]) | pl.col("date").is_in(
         holiday_peak_days()
     )
@@ -949,10 +960,10 @@ def affluence() -> pl.Expr:
 
 
 def hub_of(name: str) -> pl.Expr:
-    """Hub of the ``name`` station column (``"origine"`` or ``"destination"``),
-    null for other stations."""
-    stations = {station.upper(): hub for hub, names in HUBS.items() for station in names}
-    return pl.col(name).str.to_uppercase().replace_strict(stations, default=None)
+    """Hub of the ``name`` station (``"origine"`` or ``"destination"``, from
+    its iata code), null for other stations."""
+    stations = {code: hub for hub, codes in HUBS.items() for code in codes}
+    return pl.col(f"{name}_iata").replace_strict(stations, default=None)
 
 
 def hub_lead_time_table(period: str) -> pl.DataFrame:
@@ -961,15 +972,15 @@ def hub_lead_time_table(period: str) -> pl.DataFrame:
     time) and days before departure: mean and standard deviation over the
     departure dates.
 
-    A trip is a train leg (``TRAIN``) whose origin (direction "Départs") or
-    destination ("Arrivées") is a station of the hub; legs within one hub
-    (e.g. Lyon Part-Dieu -> Perrache) are left out. For each departure date
-    and number of days before departure, the amount is the number of such
-    legs that had a seat in that day's snapshot. Days with two snapshots
+    The trips (``TRIP``) counted are those whose origin (direction
+    "Départs") or destination ("Arrivées") is a station of the hub; legs
+    within one hub (e.g. Lyon Part-Dieu -> Perrache) are left out. For each
+    departure date and number of days before departure, the amount is the
+    number of such trips that had a seat in that day's snapshot. Days with two snapshots
     are averaged, days without snapshot are left out, and so are departures
     after the last snapshot (whose 30-day window is not complete). A date
-    counts for a period only if it has trains in that period: peak means
-    are over Fridays, Sundays and holiday eves, and only count the trains
+    counts for a period only if it has trips in that period: peak means
+    are over Fridays, Sundays and holiday eves, and only count the trips
     leaving from ``PEAK_FROM``.
     """
     origin, destination = hub_of("origine"), hub_of("destination")
@@ -1157,10 +1168,13 @@ def station_filter(name: str, station: str) -> pl.Expr:
     )
 
 
-def trip_filter(origin: str | None = None, destination: str | None = None) -> pl.Expr:
-    """Rows of the trip from ``origin`` to ``destination`` (see ``station_filter``).
+def leg_filter(origin: str | None = None, destination: str | None = None) -> pl.Expr:
+    """Rows of the leg from ``origin`` to ``destination`` (see ``station_filter``).
 
-    Either end can be ``None`` to keep all the origins or destinations.
+    Either end can be ``None`` to keep all the origins or destinations. With
+    iata codes, the rows are those of one leg (``LEG``); a name of the data
+    such as "PARIS (intramuros)" covers several stations, so the rows of
+    several legs are pooled.
     """
     filters = [
         station_filter(name, station)
@@ -1171,10 +1185,10 @@ def trip_filter(origin: str | None = None, destination: str | None = None) -> pl
 
 
 def matched_stations(origin: str | None, destination: str | None) -> pl.DataFrame:
-    """Station names and iata codes of the trip, raising if it is never served."""
+    """Station names and iata codes of the leg, raising if it is never served."""
     matched = (
         scan_files()
-        .filter(trip_filter(origin, destination))
+        .filter(leg_filter(origin, destination))
         .group_by("origine", "origine_iata", "destination", "destination_iata")
         .agg(rows=pl.len())
         .sort("rows", descending=True)
@@ -1182,7 +1196,7 @@ def matched_stations(origin: str | None, destination: str | None) -> pl.DataFram
     )
     if len(matched) == 0:
         raise typer.BadParameter(
-            f"No train from {origin or 'anywhere'} to {destination or 'anywhere'}. "
+            f"No trip from {origin or 'anywhere'} to {destination or 'anywhere'}. "
             "Use an iata code (e.g. FRBOJ) or a station name as written in the "
             "data (e.g. 'PARIS (intramuros)')."
         )
@@ -1196,11 +1210,11 @@ def availability_map(
     since_march_2026: bool = False,
 ):
     """Map of France colored by the average availability of MAXJEUNE seats
-    on trains to each destination, over the full history (default) or only
+    on trips to each destination, over the full history (default) or only
     for departures since March 2026 (``--since-march-2026``).
 
     The average availability of a destination is the share of all its
-    observations (train leg x daily snapshot, every booking day from 30 days
+    observations (trip x daily snapshot, every booking day from 30 days
     before departure to the departure day) that had a MAXJEUNE seat.
 
     Each point of France takes the value of the nearest destination station,
@@ -1308,7 +1322,7 @@ def availability_map(
     ax.set_aspect(1 / cos_lat)
     ax.set_axis_off()
     colorbar = fig.colorbar(image, ax=ax, shrink=0.6, format="{x:.0%}")
-    colorbar.set_label("Trains avec une place MAXJEUNE disponible (moyenne)")
+    colorbar.set_label("Trajets avec une place MAXJEUNE disponible (moyenne)")
     colorbar.outline.set_visible(False)
     colorbar.ax.tick_params(length=0)
     ax.set_title(
@@ -1349,7 +1363,7 @@ def best_time_evolution(
         None, help="Destination station: iata code (FRBOJ) or name ('BORDEAUX ST JEAN')."
     ),
     min_observations: int = typer.Option(
-        0, help="Drop months with fewer observations (train leg x snapshot)."
+        0, help="Drop months with fewer observations (trip x snapshot)."
     ),
 ):
     """Plot the evolution of the best day to book, per month of departure.
@@ -1359,8 +1373,8 @@ def best_time_evolution(
     seat at each booking day relative to the month's best day, which removes
     seasonal variations of the overall level.
 
-    By default all trips are pooled. With ``--origin`` and/or
-    ``--destination``, only the trains of that trip are used, and the figure
+    By default all legs are pooled. With ``--origin`` and/or
+    ``--destination``, only the trips of that leg are used, and the figure
     and table are written to ``data/generated`` instead of ``assets``.
     """
     title = "Évolution du meilleur moment pour réserver une place MAXJEUNE"
@@ -1369,29 +1383,32 @@ def best_time_evolution(
     where = None
     if origin is not None or destination is not None:
         stations = matched_stations(origin, destination)
-        print("Trip stations:")
+        print("Leg stations:")
         print(stations)
+
+        names = dict(station_names().iter_rows())
 
         def label(name: str, station: str | None) -> str:
             if station is None:
                 return "toutes gares"
-            return " / ".join(stations[name].unique(maintain_order=True).to_list())
+            codes = stations[f"{name}_iata"].unique(maintain_order=True).to_list()
+            return " / ".join(names.get(code, code) for code in codes)
 
-        trip = f"{label('origine', origin)} → {label('destination', destination)}"
-        title = [title, trip]
+        leg = f"{label('origine', origin)} → {label('destination', destination)}"
+        title = [title, leg]
         slug = re.sub(
             r"[^a-z0-9]+", "-", f"{origin or 'all'}_{destination or 'all'}".lower()
         ).strip("-")
         figure = generated_file(f"best_time_evolution_{slug}.svg")
         best_file = f"best_time_by_month_{slug}.csv"
-        where = trip_filter(origin, destination)
+        where = leg_filter(origin, destination)
 
     table = booking_lead_time_table(
         condition=pl.col("date").dt.truncate("1mo"), split_periods=False, where=where
     )
     best = best_booking_time(table, min_observations).rename({"condition": "month"})
     if len(best) == 0:
-        print("No month with a MAXJEUNE seat for this trip.")
+        print("No month with a MAXJEUNE seat for this leg.")
         raise typer.Exit(1)
     table = table.rename({"condition": "month"})
     best.drop("period").write_csv(generated_file(best_file))
@@ -1482,49 +1499,51 @@ def best_time_evolution(
         )
 
 
-def top_trips_data(n_trips: int) -> dict:
-    """Monthly best time to book of the ``n_trips`` trips with the most seats.
+def top_legs_data(n_legs: int) -> dict:
+    """Monthly best time to book of the ``n_legs`` legs with the most seats.
 
-    Trips are origin and destination names as written in the data, ranked by
-    the number of observations (train leg x daily snapshot, full history) that
-    had a MAXJEUNE seat. A trip's numbers are the same as those of
-    ``best-time-evolution --origin <origin> --destination <destination>``,
-    but all trips are computed in a single pass (filtering each trip with
-    ``trip_filter`` takes about 2s per snapshot for 100 trips).
+    Legs (``LEG``) are origin and destination iata codes, ranked by the
+    number of observations (trip x daily snapshot, full history) that had a
+    MAXJEUNE seat, and named with ``station_names``. A leg's numbers are the
+    same as those of ``best-time-evolution --origin <origin iata>
+    --destination <destination iata>``, but all legs are computed in a single
+    pass (filtering each leg with ``leg_filter`` takes about 2s per snapshot
+    for 100 legs).
     """
     table = booking_lead_time_table(
         condition=pl.struct(
-            origin=pl.col("origine"),
-            destination=pl.col("destination"),
+            origin=pl.col("origine_iata"),
+            destination=pl.col("destination_iata"),
             month=pl.col("date").dt.truncate("1mo"),
         ),
         split_periods=False,
-    ).unnest("condition")
-    ranking = (
         # Legs between two stations of the same city (Lyon Part-Dieu ->
-        # Perrache, both "LYON (intramuros)") are not trips
-        table.filter(pl.col("origin") != pl.col("destination"))
-        .group_by("origin", "destination")
+        # Perrache, both "LYON (intramuros)" in the data) are not journeys
+        where=pl.col("origine") != pl.col("destination"),
+    ).unnest("condition")
+    names = dict(station_names().iter_rows())
+    ranking = (
+        table.group_by("origin", "destination")
         .agg(pl.col("available", "total").sum())
         .sort(["available", "total", "origin"], descending=[True, True, False])
-        .head(n_trips)
+        .head(n_legs)
     )
-    trips = ["origin", "destination"]
-    table = table.join(ranking.select(trips), on=trips, how="semi").with_columns(
-        condition=pl.struct(*trips, "month")
+    leg = ["origin", "destination"]
+    table = table.join(ranking.select(leg), on=leg, how="semi").with_columns(
+        condition=pl.struct(*leg, "month")
     )
-    best = best_booking_time(table.drop(*trips, "month")).unnest("condition")
+    best = best_booking_time(table.drop(*leg, "month")).unnest("condition")
     months = sorted(table["month"].unique().to_list())
     month_index = {month: i for i, month in enumerate(months)}
 
     result = []
     for rank, row in enumerate(ranking.iter_rows(named=True), start=1):
-        in_trip = (pl.col("origin") == row["origin"]) & (
+        in_leg = (pl.col("origin") == row["origin"]) & (
             pl.col("destination") == row["destination"]
         )
         # probability[month][days_before], null when the cell was not observed
         probability = [[None] * 31 for _ in months]
-        for cell in table.filter(in_trip, pl.col("days_before") <= 30).iter_rows(named=True):
+        for cell in table.filter(in_leg, pl.col("days_before") <= 30).iter_rows(named=True):
             probability[month_index[cell["month"]]][cell["days_before"]] = round(
                 cell["probability"], 4
             )
@@ -1532,6 +1551,8 @@ def top_trips_data(n_trips: int) -> dict:
             {
                 "origin": row["origin"],
                 "destination": row["destination"],
+                "origin_name": names.get(row["origin"], row["origin"]),
+                "destination_name": names.get(row["destination"], row["destination"]),
                 "rank": rank,
                 "available": row["available"],
                 "total": row["total"],
@@ -1544,7 +1565,7 @@ def top_trips_data(n_trips: int) -> dict:
                         "probability": round(b["best_probability"], 4),
                         "observations": b["observations"],
                     }
-                    for b in best.filter(in_trip).sort("month").iter_rows(named=True)
+                    for b in best.filter(in_leg).sort("month").iter_rows(named=True)
                 ],
             }
         )
@@ -1554,7 +1575,7 @@ def top_trips_data(n_trips: int) -> dict:
         "generated": f"{requests['requests_end']:%Y-%m-%d}",
         "departures_from": f"{requests['requests_start'] + timedelta(days=31):%Y-%m-%d}",
         "months": [f"{month:%Y-%m}" for month in months],
-        "trips": result,
+        "legs": result,
     }
 
 
@@ -1568,50 +1589,50 @@ def write_page(template: str, placeholder: str, data: dict, output: Path) -> int
     return len(page)
 
 
-def train_groups_data(curve_types: int, groups: int, seed: int) -> dict:
-    """Groups of train services ("Groupes de trains") for a page: their
-    matrices and facts (``train_cluster_page_data``) and the map of their
-    lines (``train_route_map``)."""
-    trains = train_cluster_input()
-    fit = fit_train_clusters(trains, curve_types, groups, seed)
-    data = train_cluster_page_data(trains, fit)
-    data["map"] = train_route_map(trains["services"], fit["labels"])
+def service_groups_data(curve_types: int, groups: int, seed: int) -> dict:
+    """Groups of services ("Groupes de services") for a page: their
+    matrices and facts (``service_cluster_page_data``) and the map of their
+    lines (``service_route_map``)."""
+    services = service_cluster_input()
+    fit = fit_service_clusters(services, curve_types, groups, seed)
+    data = service_cluster_page_data(services, fit)
+    data["map"] = service_route_map(services["services"], fit["labels"])
     return data
 
 
 @app.command()
 def best_time_page(
-    n_trips: int = typer.Option(100, help="Number of trips in the trip picker."),
-    curve_types: int = typer.Option(TRAIN_CURVE_TYPES, help="Number of typical booking curves."),
-    groups: int = typer.Option(TRAIN_GROUPS, help="Number of groups of train services."),
+    n_legs: int = typer.Option(100, help="Number of legs in the leg picker."),
+    curve_types: int = typer.Option(SERVICE_CURVE_TYPES, help="Number of typical booking curves."),
+    groups: int = typer.Option(SERVICE_GROUPS, help="Number of groups of services."),
     seed: int = typer.Option(0, help="Random seed."),
     output: Path = typer.Option(Path("assets/best_time_page.html"), help="HTML page to write."),
 ):
     """Interactive page with two sections: "Quand réserver sur votre
-    trajet ?" (pick one of the ``n_trips`` trips with the most seats, see
-    its best day to book and its heatmap) and "Groupes de trains" (the
-    groups of train services found by ``cluster-trains``, with the map of
-    their lines and the seat matrices of their most typical trains).
+    liaison ?" (pick one of the ``n_legs`` legs with the most seats, see
+    its best day to book and its heatmap) and "Groupes de services" (the
+    groups of services found by ``cluster-services``, with the map of
+    their lines and the seat matrices of their most typical services).
 
     The page is ``templates/best_time_page.html`` with the data embedded.
     Requires ``download-aux`` for the station coordinates and the outline
     of France.
     """
-    data = top_trips_data(n_trips)
-    data["trains"] = train_groups_data(curve_types, groups, seed)
+    data = top_legs_data(n_legs)
+    data["services"] = service_groups_data(curve_types, groups, seed)
     size = write_page("templates/best_time_page.html", "__PAGE_DATA__", data, output)
     print(
-        f"{len(data['trips'])} trips, {data['trains']['services']} trains in {groups} groups, "
+        f"{len(data['legs'])} legs, {data['services']['n_services']} services in {groups} groups, "
         f"page written to {output} ({size / 1e6:.1f} MB)"
     )
 
 
 @app.command()
-def cluster_trips(
+def cluster_legs(
     k: int = typer.Option(
         6, help="Number of clusters (6: most stable in --choose-k, Nov. 2026)."
     ),
-    n_trips: int = typer.Option(100, help="Number of trips (with the most seats) to cluster."),
+    n_legs: int = typer.Option(100, help="Number of legs (with the most seats) to cluster."),
     levels: int = typer.Option(100, help="Quantile levels per month in the embedding."),
     seed: int = typer.Option(0, help="Random seed of k-means."),
     choose: bool = typer.Option(
@@ -1622,24 +1643,24 @@ def cluster_trips(
     ),
     max_k: int = typer.Option(12, help="Largest k tried by --choose-k."),
 ):
-    """Cluster trips by their full (days before departure x month) matrix,
+    """Cluster legs by their full (days before departure x month) matrix,
     with k-means on the Wasserstein-2 distance between booking-day
     distributions (see ``wasserstein_embedding``).
 
-    Two trips are close when, month by month, their seats appear at the same
+    Two legs are close when, month by month, their seats appear at the same
     number of days before departure, whatever their overall availability.
-    Writes ``trip_clusters.csv`` and ``trip_clusters.svg`` (barycenter of
+    Writes ``leg_clusters.csv`` and ``leg_clusters.svg`` (barycenter of
     each cluster) to ``data/generated``. With ``--choose-k``, prints the
     scores of ``choose_k`` instead and writes them to ``choose_k.csv``.
     """
-    data = top_trips_data(n_trips)
-    trips, months = data["trips"], data["months"]
+    data = top_legs_data(n_legs)
+    legs, months = data["legs"], data["months"]
 
     if choose:
-        X, filled = trip_embeddings(data, levels)
+        X, filled = leg_embeddings(data, levels)
         print(
-            f"{len(trips)} trips x {len(months)} months, {filled} "
-            "trip-months without seats filled with the trip's average"
+            f"{len(legs)} legs x {len(months)} months, {filled} "
+            "leg-months without seats filled with the leg's average"
         )
         scores = choose_k(X, len(months), max_k=max_k, seed=seed)
         scores.write_csv(generated_file("choose_k.csv"))
@@ -1660,24 +1681,26 @@ def cluster_trips(
         print(f"Most stable: k = {tried.sort('stability')['k'][-1]}")
         return
 
-    result = cluster_trip_data(data, k=k, levels=levels, seed=seed)
+    result = cluster_leg_data(data, k=k, levels=levels, seed=seed)
     print(
-        f"{len(trips)} trips x {len(months)} months, {result['filled_months']} "
-        f"trip-months without seats filled with the trip's average, "
+        f"{len(legs)} legs x {len(months)} months, {result['filled_months']} "
+        f"leg-months without seats filled with the leg's average, "
         f"silhouette {result['silhouette']:.3f}"
     )
 
     clusters = pl.DataFrame(
         {
-            "origin": [t["origin"] for t in trips],
-            "destination": [t["destination"] for t in trips],
-            "rank": [t["rank"] for t in trips],
-            "available": [t["available"] for t in trips],
+            "origin": [t["origin"] for t in legs],
+            "destination": [t["destination"] for t in legs],
+            "origin_name": [t["origin_name"] for t in legs],
+            "destination_name": [t["destination_name"] for t in legs],
+            "rank": [t["rank"] for t in legs],
+            "available": [t["available"] for t in legs],
             "group": [label + 1 for label in result["labels"]],
             "distance_days": result["distance"],
         }
     ).sort("group", "distance_days")
-    clusters.write_csv(generated_file("trip_clusters.csv"))
+    clusters.write_csv(generated_file("leg_clusters.csv"))
 
     barycenters = pl.DataFrame(
         [
@@ -1693,13 +1716,13 @@ def cluster_trips(
             members = clusters.filter(pl.col("group") == c + 1)
             recent = result["median_day"][c, -6:]
             print(
-                f"\nGroup {c + 1}: {len(members)} trips, median booking day of the seats "
+                f"\nGroup {c + 1}: {len(members)} legs, median booking day of the seats "
                 f"over the last 6 months: {', '.join(f'{d:.0f}' for d in recent)}"
             )
-            print(members.select("rank", "origin", "destination", "distance_days").head(8))
+            print(members.select("rank", "origin_name", "destination_name", "distance_days").head(8))
 
     plot = (
-        alt.Chart(barycenters, title="Barycentre de chaque groupe de trajets (Wasserstein)")
+        alt.Chart(barycenters, title="Barycentre de chaque groupe de liaisons (Wasserstein)")
         .mark_rect()
         .encode(
             x=alt.X(
@@ -1728,64 +1751,66 @@ def cluster_trips(
         )
         .properties(width=320, height=200)
     )
-    plot.save(generated_file("trip_clusters.svg"))
-    print(f"\nClusters written to {generated_file('trip_clusters.csv')} and trip_clusters.svg")
+    plot.save(generated_file("leg_clusters.svg"))
+    print(f"\nClusters written to {generated_file('leg_clusters.csv')} and leg_clusters.svg")
 
 
 @app.command()
-def cluster_trains(
-    curve_types: int = typer.Option(TRAIN_CURVE_TYPES, help="Number of typical booking curves."),
-    groups: int = typer.Option(TRAIN_GROUPS, help="Number of groups of train services."),
-    min_dates: int = typer.Option(100, help="Keep services proposed on at least this many dates."),
+def cluster_services(
+    curve_types: int = typer.Option(SERVICE_CURVE_TYPES, help="Number of typical booking curves."),
+    groups: int = typer.Option(SERVICE_GROUPS, help="Number of groups of services."),
+    min_dates: int = typer.Option(30, help="Keep services proposed on at least this many dates."),
     seed: int = typer.Option(0, help="Random seed."),
     choose: bool = typer.Option(
-        False, "--choose", help="Only print the scores of the hyperparameter grid (choose_train_clusters)."
+        False, "--choose", help="Only print the scores of the hyperparameter grid (choose_service_clusters)."
     ),
 ):
-    """Cluster train services by their seat matrix (days before departure x
-    departure date, see ``service_matrices``), for departures since
-    ``SERVICES_FROM``.
+    """Cluster services (``SERVICE``: origin, destination, weekday and
+    departure time) by their seat matrix (days before departure x week, see
+    ``service_matrices``), for departures since ``SERVICES_FROM``.
 
     Distance: each matrix is treated as a sample of booking curves (its
     columns). The curves of all services are summarised by ``curve_types``
     typical curves (k-means); a service is described by the share of its
     columns of each type, and two services are compared with the Hellinger
     distance between these shares. Groups are found with k-means on that
-    distance. Writes ``data/generated/train_clusters.csv`` (or
-    ``choose_train_clusters.csv`` with ``--choose``).
+    distance. Writes ``data/generated/service_clusters.csv`` (or
+    ``choose_service_clusters.csv`` with ``--choose``).
     """
-    data = train_cluster_input(min_dates)
+    data = service_cluster_input(min_dates)
     print(f"{len(data['matrices'])} services, {len(data['curves'])} booking curves")
     if choose:
-        scores = choose_train_clusters(data, seed=seed)
-        scores.write_csv(generated_file("choose_train_clusters.csv"))
+        scores = choose_service_clusters(data, seed=seed)
+        scores.write_csv(generated_file("choose_service_clusters.csv"))
         best = scores.filter(pl.col("groups") >= 3).sort("stability", "silhouette")[-1]
         with pl.Config(tbl_rows=-1, float_precision=3):
             print(scores)
         print(f"Most stable with at least 3 groups: {best['curve_types'][0]} curve types, {best['groups'][0]} groups")
         return
 
-    fit = fit_train_clusters(data, curve_types, groups, seed)
+    fit = fit_service_clusters(data, curve_types, groups, seed)
     clusters = data["services"].with_columns(
         group=pl.Series(fit["labels"] + 1),
         distance=pl.Series(fit["distance"]).round(3),
         dates=pl.Series(data["observed"].sum(axis=1)),
     ).drop("row", "id")
-    clusters.sort("group", "distance").write_csv(generated_file("train_clusters.csv"))
-    page = train_cluster_page_data(data, fit, n_members=5)
+    clusters.sort("group", "distance").write_csv(generated_file("service_clusters.csv"))
+    page = service_cluster_page_data(data, fit, n_members=5)
     for g, group in enumerate(page["groups"], start=1):
         print(
             f"\nGroup {g}: {group['size']} services, {group['seat_share']:.1%} of cells with a seat, "
             f"median departure {int(group['median_hour'])}h{round(group['median_hour'] % 1 * 60):02d}, "
             f"{group['peak_share']:.0%} of departures in peak periods"
         )
-        print("  main trips:", "; ".join(f"{o} -> {d} ({n})" for o, d, n in group["top_trips"]))
+        weekdays = " ".join(f"{day} {share:.0%}" for day, share in zip("LMMJVSD", group["weekday_shares"]))
+        print("  weekdays:", weekdays)
+        print("  main legs:", "; ".join(f"{o} -> {d} ({n})" for o, d, n in group["top_legs"]))
         top = sorted(range(curve_types), key=lambda i: -group["curve_shares"][i])[:4]
         for i in top:
             curve = page["curve_types"][i]
             print(f"  {group['curve_shares'][i]:5.1%} curve type {i + 1}: seat probability J-29..J-0 "
                   + "".join(" .:-=+*#%@"[min(9, int(p * 10))] for p in reversed(curve)))
-    print(f"\nWritten to {generated_file('train_clusters.csv')}")
+    print(f"\nWritten to {generated_file('service_clusters.csv')}")
 
 
 @app.command()
@@ -1833,10 +1858,10 @@ def match_iata():
     ############################################################################
     # 1. Collect all (name, iata) from origins and destinations.               #
     ############################################################################
-    trips = scan_files(apply_trip_filters=True)
+    rows = scan_files(apply_scope_filters=True)
     pairs = pl.concat(
         [
-            trips.select("axe", name=pl.col(name), iata=pl.col(f"{name}_iata"))
+            rows.select("axe", name=pl.col(name), iata=pl.col(f"{name}_iata"))
             for name in ("origine", "destination")
         ]
     ).unique(["name", "iata"])
@@ -1844,7 +1869,7 @@ def match_iata():
     ############################################################################
     # 2. Filter out (name, iata) pairs that are not relevant for MAXJEUNE.     #
     ############################################################################
-    pairs = pairs.filter(*trip_filters()).collect(engine="streaming")
+    pairs = pairs.filter(*scope_filters()).collect(engine="streaming")
 
     ############################################################################
     # 3. Match iata to the resarail iata.                                      #
@@ -1926,7 +1951,7 @@ def dev():
     tgv_stations = tgv_stations.drop_nulls()
     tgv_stations.write_csv("tgv_stations.csv")
 
-    trips = (
+    legs = (
         (
             pl.scan_parquet(MAXJEUNE_FOLDER / "2025-11-16.parquet")
             .group_by("origine_iata", "destination_iata")
@@ -1949,8 +1974,8 @@ def dev():
         )
         .drop("iata", "iata_right")
     )
-    print(trips)
-    trips.write_csv("tgv_trips.csv")
+    print(legs)
+    legs.write_csv("tgv_legs.csv")
 
 
 if __name__ == "__main__":

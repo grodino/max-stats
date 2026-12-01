@@ -6,11 +6,11 @@ Ce dépot sauvegarde les [données](https://ressources.data.sncf.com/api/explore
  
 Ce jeu de données archive **<span id="n_requested_days">791</span> jours** de requêtes du **<span id="requests_start">2024-09-26</span>** au **<span id="requests_end">2026-12-01</span>**. Il manque **<span id="n_missing_days">6</span> jours**. 
 
-![Graphique du nombre de trajets disponible en MAXJEUNE en fonction de la date de réservation, et carte du réseau parcouru par les trajets (épaisseur selon le logarithme du nombre de trains sur chaque voie)](assets/n_available_trips.svg)
+![Graphique du nombre de trajets disponibles en MAXJEUNE en fonction de la date de réservation, et carte du réseau parcouru par ces trajets (épaisseur selon le logarithme du nombre de circulations sur chaque voie)](assets/n_available_trips.svg)
 
 ## Rapport interactif
 
-Le [rapport MAXJEUNE](https://grodino.github.io/max-stats/) présente les meilleurs jours pour réserver et les groupes de trains. GitHub Pages redirige cette adresse vers le domaine `godinot.xyz`.
+Le [rapport MAXJEUNE](https://grodino.github.io/max-stats/) présente les meilleurs jours pour réserver par liaison et les groupes de services. GitHub Pages redirige cette adresse vers le domaine `godinot.xyz`.
 Pour le régénérer, lancer `uv run main.py download-aux` si les données auxiliaires sont absentes, puis exécuter la commande suivante.
 
 ```bash
@@ -29,17 +29,20 @@ Si plusieurs requêtes ont lieu le même jour (par exemple quand le télécharge
 
 ## Réutilisation 
 Les données sont produites par la SNCF, la licence est indiquée sur la [page](https://ressources.data.sncf.com/explore/dataset/tgvmax/information/) du jeu de données.
-Le tracé des voies de la carte provient du jeu de données [Vitesse maximale nominale sur ligne](https://ressources.data.sncf.com/explore/dataset/vitesse-maximale-nominale-sur-ligne/information/) de SNCF Réseau.
 Vous en faites ce que vous voulez.
 
-## Nettoyage
-Un certain nombre de trajets concernent des trajets vers l'étranger ou en autocar, d'autres sont mis à jours au cours du mois précédent leur départ et d'autres n'ont tout simplement pas de nom d'origine/destination. Tous ces trajets sont filtrés avec les critères suivants:
+## Nettoyage & conventions
+Un certain nombre de lignes concernent des trains vers l'étranger ou des autocars, d'autres sont mises à jour au cours du mois précédent leur départ et d'autres n'ont tout simplement pas de nom d'origine/destination. Toutes ces lignes sont filtrées (`scope_filters`) avec les critères suivants :
 ```python
 pl.col(name) != "TBD",
 pl.col(name) != "",
 pl.col(axe) != "AUTOCAR SNCF",
 pl.col(axe) != "INTERNATIONAL",
 ``` 
+
+- Un *trajet* ([`TRIP`](max_stats/utils.py#L30)) est identifié par la clef `(origine_iata, destination_iata, date, heure_depart)`. Une fois réunies les lignes des différentes voitures et des trains couplés (plusieurs `train_no`), le trajet a une place MAXJEUNE si l'une de ses lignes en a une.
+- Un *service*  ([`SERVICE`](max_stats/utils.py#L31)) est identifié par la clef `(origine_iata, destination_iata, jour de la semaine, heure_depart)`
+- Une *liaison* ([`LEG`](max_stats/utils.py#L32)) est identifiée par la clef `(origine_iata, destination_iata)`.
 
 ## TODO
 
