@@ -1,4 +1,24 @@
-"""Paths, filters and calendar shared by main.py and the analysis modules."""
+"""Paths, keys, filters and calendar shared by main.py and the analysis
+modules.
+
+Rows of the data are grouped with three keys, where origin and destination
+are station iata codes (``origine_iata``, ``destination_iata``). The names
+of the data (``origine``, ``destination``) are not keys: they can cover a
+whole city ("PARIS (intramuros)" is every Paris station) and some changed
+over time. ``station_names`` gives a name to each code.
+
+- a trip (``TRIP``) is one departure: origin, destination, departure date
+  and departure time. Its rows in one snapshot are the carriages and coupled
+  units (several train numbers) of that departure, merged with ``HAS_SEAT``
+  ``.any()``: one snapshot then has one result per trip.
+- a service (``SERVICE``) is a regular departure: origin, destination,
+  weekday and departure time. Its trips are the departures on each date of
+  that weekday.
+- a leg (``LEG``) is an origin and a destination, served by many services.
+
+A run (``RUN``: train number and date) is one vehicle along all its stops; it
+is only used to rebuild the stops of trips on a map.
+"""
 
 from datetime import date, time, timedelta
 from pathlib import Path
@@ -7,6 +27,12 @@ import polars as pl
 
 DATA_FOLDER = Path("data")
 IATA_MATCH = {"FRPAZ": "FRESB", "FRPNO": "FRCCP"}
+TRIP = ["origine_iata", "destination_iata", "date", "heure_depart"]
+SERVICE = ["origine_iata", "destination_iata", "weekday", "heure_depart"]
+LEG = ["origine_iata", "destination_iata"]
+RUN = ["train_no", "date"]
+# Weekday of a trip (1 = Monday), the column of the ``SERVICE`` key
+WEEKDAY = pl.col("date").dt.weekday()
 HAS_SEAT = pl.col("od_happy_card") == "OUI"
 # Day (Europe/Paris) a snapshot describes. Snapshots are taken at night
 # (around 23h-3h Paris time) and shifted by 2h so that a 23h snapshot counts
@@ -19,12 +45,12 @@ BOOKING_DAY = (
 MAXJEUNE_FOLDER = DATA_FOLDER / "maxjeune"
 
 
-def trip_filters(name="name", axe="axe"):
-    """Filters to remove trips that have an inconsistent name or are oustide of
-    MAXJEUNE scope
+def scope_filters(name="name", axe="axe"):
+    """Filters to remove rows that have an inconsistent station name or are
+    outside of MAXJEUNE scope
 
     - Some origins/destinations are described as TBD, then with a name in the
-      files. I remove pairs with TBD as name.
+      files. I remove rows with TBD as name.
     - Some origin/destinations are empty strings.I remove them.
     - Some origins/destinations correspond to buses. I remove them.
     - Some origins/destinations correspond to international train stations. I
@@ -92,6 +118,19 @@ def holiday_peak_days(years: range = range(2024, 2028)) -> list[date]:
             last += timedelta(days=1)
         days |= {first - timedelta(days=1), last}
     return sorted(d for d in days if d.isoweekday() not in (5, 7))
+
+
+def station_names() -> pl.DataFrame:
+    """Name of each MAXJEUNE iata code (``iata``, ``name``), e.g. "Paris
+    Gare de Lyon" for FRPLY where the data says "PARIS (intramuros)" (from
+    download-aux; every code of the data has exactly one name there)."""
+    return (
+        pl.scan_parquet(DATA_FOLDER / "stations.parquet")
+        .drop_nulls(["iata", "name"])
+        .group_by("iata")
+        .agg(pl.col("name").sort_by("is_suggestable", descending=True, nulls_last=True).first())
+        .collect()
+    )
 
 
 def station_coordinates() -> pl.DataFrame:

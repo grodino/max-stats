@@ -2,7 +2,7 @@
 <title>Meilleur jour MAXJEUNE</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
-/* Layout: one reading column; picker, trip figures, trip heatmap, then the train groups (map or seat matrix beside the train list). */
+/* Layout: one reading column; picker, leg figures, leg heatmap, then the service groups (map or seat matrix beside the service list). */
 /* Colors follow the repo figures (main.py THEME): one blue ramp, an orange accent for markers. */
 :root {
   --bg: #ffffff;
@@ -141,22 +141,22 @@ input, select, button { font: inherit; color: var(--ink); }
 @media (max-width: 760px) { .group-panel { grid-template-columns: minmax(0, 1fr); } }
 @media (min-width: 761px) { .members { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 1rem); } }
 
-/* Train groups */
-.trains { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; border-top: 1px solid var(--line); padding-top: 2rem; }
+/* Service groups */
+.services { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; border-top: 1px solid var(--line); padding-top: 2rem; }
 .curve-types { display: grid; gap: 0.5rem; }
 .curve-strip { display: flex; flex-wrap: wrap; gap: 0.75rem; }
 .curve { display: grid; justify-items: center; gap: 0.2rem; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .curve svg { display: block; }
-.trips-line { margin: 0; color: var(--muted); }
+.legs-line { margin: 0; color: var(--muted); }
 .land { fill: var(--surface); stroke: var(--axis); stroke-width: 0.75; stroke-linejoin: round; }
 .route { stroke: var(--r4); stroke-linecap: round; fill: none; }
 .route-hover { stroke: var(--accent); stroke-linecap: round; fill: none; pointer-events: none; }
 .station { fill: var(--ink); stroke: var(--bg); stroke-width: 1; }
 .station-minor { fill: var(--muted); }
 .station-label { fill: var(--ink); font-size: 11px; font-family: var(--font); paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
-#train-view { scroll-margin-top: 1rem; }
-#train-map { display: grid; gap: 0.5rem; }
-#train-map[hidden] { display: none; }
+#service-view { scroll-margin-top: 1rem; }
+#service-map { display: grid; gap: 0.5rem; }
+#service-map[hidden] { display: none; }
 
 .method { display: grid; gap: 0.5rem; max-width: 42rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1.25rem; }
 .method p { margin: 0; }
@@ -168,21 +168,21 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 <main class="page">
   <header class="intro">
     <p class="eyebrow">MAXJEUNE · données SNCF Open Data</p>
-    <h1>Quand réserver sur votre trajet ?</h1>
+    <h1>Quand réserver sur votre liaison ?</h1>
     <p class="lede">Pour chaque mois de départ, la chance de trouver une place MAXJEUNE selon le nombre de jours avant le départ, comparée au meilleur jour du mois.</p>
   </header>
 
-  <section class="picker" id="picker" aria-label="Choix du trajet">
-    <label for="trip-select">Trajet</label>
+  <section class="picker" id="picker" aria-label="Choix de la liaison">
+    <label for="leg-select">Liaison</label>
     <div class="picker-row">
-      <input id="trip-search" type="search" placeholder="Filtrer : Lyon, Bordeaux…" autocomplete="off" aria-label="Filtrer les trajets">
-      <select id="trip-select"></select>
+      <input id="leg-search" type="search" placeholder="Filtrer : Lyon, Bordeaux…" autocomplete="off" aria-label="Filtrer les liaisons">
+      <select id="leg-select"></select>
       <button id="swap" type="button">Sens inverse</button>
     </div>
-    <p class="hint" id="picker-hint">Trajets classés par nombre de places MAXJEUNE observées.</p>
+    <p class="hint" id="picker-hint">Liaisons classées par nombre de places MAXJEUNE observées.</p>
   </section>
 
-  <section class="summary" id="summary" aria-label="Résumé du trajet">
+  <section class="summary" id="summary" aria-label="Résumé de la liaison">
     <div class="stat" id="stat-best">
       <span class="stat-label">Meilleur jour, 6 derniers mois</span>
       <span class="stat-value accent" id="best-day">—</span>
@@ -206,53 +206,54 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
       <p class="chart-sub">Probabilité de trouver une place, rapportée au meilleur jour du mois de départ</p>
     </div>
     <div class="legend" data-legend="Meilleur jour"></div>
-    <div class="chart" id="trip-chart"></div>
+    <div class="chart" id="leg-chart"></div>
   </section>
 
-  <section class="trains" id="trains" aria-labelledby="trains-title">
+  <section class="services" id="services" aria-labelledby="services-title">
     <div class="chart-head">
-      <h2 id="trains-title">Groupes de trains</h2>
-      <p class="chart-sub" id="trains-sub"></p>
+      <h2 id="services-title">Groupes de services</h2>
+      <p class="chart-sub" id="services-sub"></p>
     </div>
-    <div class="group-tabs" id="train-tabs" role="group" aria-label="Groupes de trains"></div>
+    <div class="group-tabs" id="service-tabs" role="group" aria-label="Groupes de services"></div>
     <div class="group-panel">
-      <div class="chart-block" id="train-view">
+      <div class="chart-block" id="service-view">
         <div class="group-view-head">
           <div class="chart-head">
-            <h3 id="train-title">—</h3>
-            <p class="chart-sub" id="train-view-sub"></p>
+            <h3 id="service-title">—</h3>
+            <p class="chart-sub" id="service-view-sub"></p>
           </div>
           <div class="view-actions">
-            <button class="link-button" id="train-reset" type="button" hidden>Revenir à la carte du groupe</button>
+            <button class="link-button" id="service-reset" type="button" hidden>Revenir à la carte du groupe</button>
           </div>
         </div>
         <div class="group-facts">
-          <div class="fact"><span class="fact-value" id="train-size">—</span><span class="fact-label">Trains dans le groupe</span></div>
-          <div class="fact"><span class="fact-value" id="train-seats">—</span><span class="fact-label">Cases avec une place</span></div>
-          <div class="fact"><span class="fact-value" id="train-hour">—</span><span class="fact-label">Heure de départ médiane</span></div>
+          <div class="fact"><span class="fact-value" id="service-size">—</span><span class="fact-label">Services dans le groupe</span></div>
+          <div class="fact"><span class="fact-value" id="service-seats">—</span><span class="fact-label">Cases avec une place</span></div>
+          <div class="fact"><span class="fact-value" id="service-hour">—</span><span class="fact-label">Heure de départ médiane</span></div>
+          <div class="fact"><span class="fact-value" id="service-weekday">—</span><span class="fact-label">Jour le plus fréquent</span></div>
         </div>
-        <div class="legend" id="train-legend"></div>
-        <div class="chart" id="train-chart"></div>
-        <div class="chart" id="train-map" hidden></div>
-        <div class="curve-types" id="train-curve-types">
+        <div class="legend" id="service-legend"></div>
+        <div class="chart" id="service-chart"></div>
+        <div class="chart" id="service-map" hidden></div>
+        <div class="curve-types" id="service-curve-types">
           <h3>Courbes de réservation typiques du groupe</h3>
-          <p class="chart-sub">Chaque colonne d'une matrice est une courbe de réservation. Voici les courbes typiques les plus fréquentes dans le groupe (de J-29 en haut à J-0 en bas, plus foncé : place plus souvent disponible) et la part des colonnes du groupe qui leur ressemblent le plus.</p>
-          <div class="curve-strip" id="train-curves"></div>
+          <p class="chart-sub">Chaque colonne d'une matrice est la courbe de réservation d'un trajet. Voici les courbes typiques les plus fréquentes dans le groupe (de J-29 en haut à J-0 en bas, plus foncé : place plus souvent disponible) et la part des colonnes du groupe qui leur ressemblent le plus.</p>
+          <div class="curve-strip" id="service-curves"></div>
         </div>
-        <p class="trips-line" id="train-trips"></p>
+        <p class="legs-line" id="service-legs"></p>
       </div>
-      <div class="members" id="train-members">
-        <div class="members-head"><span id="train-members-count">—</span><span>dates · places</span></div>
-        <ul class="member-list" id="train-member-list"></ul>
+      <div class="members" id="service-members">
+        <div class="members-head"><span id="service-members-count">—</span><span>semaines · places</span></div>
+        <ul class="member-list" id="service-member-list"></ul>
       </div>
     </div>
   </section>
 
   <section class="method" id="method">
     <h3>Méthode</h3>
-    <p>Une observation est un train vu dans une des recherches quotidiennes du jeu de données SNCF, entre 0 et 30 jours avant son départ. La probabilité d'une case est la part des trains du mois qui avaient une place MAXJEUNE à ce nombre de jours du départ. Les cars, les trains internationaux et les OUIGO sont exclus.</p>
-    <p>Les couleurs comparent chaque jour au meilleur jour du même mois, ce qui efface les variations saisonnières du niveau général. Le classement des trajets compte toutes les observations avec une place sur l'historique.</p>
-    <p>Groupes de trains : les trajets entre deux gares d'une même ville sont exclus. Sur la carte, les arrêts de chaque train sont ordonnés par leurs horaires et reliés en ligne droite ; un train régulier circulant avec des arrêts différents selon les jours garde sa suite d'arrêts la plus fréquente. Groupes calculés par <code>uv run main.py cluster-trains</code>.</p>
+    <p>Une observation est un trajet vu dans une des recherches quotidiennes du jeu de données SNCF, entre 0 et 30 jours avant son départ. La probabilité d'une case est la part des trajets du mois qui avaient une place MAXJEUNE à ce nombre de jours du départ. Les cars, les trains internationaux et les OUIGO sont exclus.</p>
+    <p>Les couleurs comparent chaque jour au meilleur jour du même mois, ce qui efface les variations saisonnières du niveau général. Une liaison est une gare d'origine et une gare de destination, desservies par plusieurs trajets ; son classement compte toutes les observations avec une place sur l'historique.</p>
+    <p>Groupes de services : les liaisons entre deux gares d'une même ville sont exclues. Sur la carte, les arrêts de chaque circulation (numéro de train et date) sont ordonnés par leurs horaires et reliés en ligne droite ; un service dont les trajets n'ont pas tous les mêmes arrêts garde sa suite d'arrêts la plus fréquente. Groupes calculés par <code>uv run main.py cluster-services</code>.</p>
     <p id="method-window"></p>
   </section>
 </main>
@@ -262,14 +263,14 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 (function () {
   "use strict";
   var DATA = JSON.parse(document.getElementById("page-data").textContent);
-  var trips = DATA.trips;
+  var legs = DATA.legs;
   var months = DATA.months.map(function (m) {
     var parts = m.split("-");
     return new Date(Number(parts[0]), Number(parts[1]) - 1, 1);
   });
   var THRESHOLDS = [0.5, 0.7, 0.8, 0.9, 0.95];
   var RAMP_LABELS = ["< 50 %", "50 %", "70 %", "80 %", "90 %", "95 %+"];
-  var STORAGE_KEY = "maxjeune-trip";
+  var STORAGE_KEY = "maxjeune-leg";
   var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   var nf = new Intl.NumberFormat("fr-FR");
@@ -282,9 +283,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   var dayLong = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric" });
 
   function $(id) { return document.getElementById(id); }
-  function key(trip) { return trip.origin + "→" + trip.destination; }
+  function key(leg) { return leg.origin + "→" + leg.destination; }
   var byKey = {};
-  trips.forEach(function (t) { byKey[key(t)] = t; });
+  legs.forEach(function (t) { byKey[key(t)] = t; });
 
   // Station names are upper case in the data:
   // "AIX EN PROVENCE TGV" -> "Aix en Provence TGV"
@@ -300,7 +301,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
       return word.charAt(0).toUpperCase() + word.slice(1);
     });
   }
-  function tripLabel(t) { return pretty(t.origin) + " → " + pretty(t.destination); }
+  // Legs and services are named after their stations (iata codes); the map keeps the city names of the data
+  function legLabel(t) { return t.origin_name + " → " + t.destination_name; }
   function normalize(s) { return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
   function relativeClass(rel) {
     var i = 0;
@@ -456,19 +458,19 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     tip.style.top = ty + "px";
   };
 
-  var tripChart = new Heatmap($("trip-chart"), "Probabilité de trouver une place, par mois de départ et jour avant le départ");
-  // Heatmap of a trip: probability relative to the best day of each month
-  function tripSpec(trip) {
+  var legChart = new Heatmap($("leg-chart"), "Probabilité de trouver une place, par mois de départ et jour avant le départ");
+  // Heatmap of a leg: probability relative to the best day of each month
+  function legSpec(leg) {
     var bestByMonth = {};
-    trip.best.forEach(function (b) { bestByMonth[b.month] = b; });
+    leg.best.forEach(function (b) { bestByMonth[b.month] = b; });
     return {
-      values: trip.probability,
+      values: leg.probability,
       ref: months.map(function (_, mi) { return bestByMonth[mi] ? bestByMonth[mi].probability : null; }),
-      markers: trip.best,
+      markers: leg.best,
       tip: function (mi, d) {
-        var p = trip.probability[mi][d], b = bestByMonth[mi];
+        var p = leg.probability[mi][d], b = bestByMonth[mi];
         if (p === null) return ["Pas observé"];
-        return [pct1.format(p) + " des trains avaient une place",
+        return [pct1.format(p) + " des trajets avaient une place",
           b ? pct.format(p / b.probability) + " du meilleur jour (" + dayLabel(b.best) + ", " + pct1.format(b.probability) + ")"
             : "Aucune place ce mois-ci"];
       }
@@ -496,38 +498,38 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 
   // Picker
   var current = null;
-  var els = { search: $("trip-search"), select: $("trip-select"), swap: $("swap"), hint: $("picker-hint") };
+  var els = { search: $("leg-search"), select: $("leg-select"), swap: $("swap"), hint: $("picker-hint") };
   function fillSelect(query) {
     var q = normalize(query.trim());
-    var shown = trips.filter(function (t) { return !q || normalize(t.origin + " " + t.destination).indexOf(q) !== -1; });
+    var shown = legs.filter(function (t) { return !q || normalize([t.origin_name, t.destination_name, t.origin, t.destination].join(" ")).indexOf(q) !== -1; });
     els.select.textContent = "";
     shown.forEach(function (t) {
       var opt = document.createElement("option");
       opt.value = key(t);
-      opt.textContent = t.rank + ". " + tripLabel(t) + " · " + nf.format(t.available) + " places";
+      opt.textContent = t.rank + ". " + legLabel(t) + " · " + nf.format(t.available) + " places";
       els.select.appendChild(opt);
     });
     els.hint.textContent = shown.length
-      ? (q ? shown.length + " trajet" + (shown.length > 1 ? "s" : "") + " sur " + trips.length + ", classés par nombre de places MAXJEUNE observées."
-           : "Trajets classés par nombre de places MAXJEUNE observées.")
-      : "Aucun trajet ne correspond. Essayez un nom de ville, par exemple Lyon.";
+      ? (q ? shown.length + " liaison" + (shown.length > 1 ? "s" : "") + " sur " + legs.length + ", classées par nombre de places MAXJEUNE observées."
+           : "Liaisons classées par nombre de places MAXJEUNE observées.")
+      : "Aucune liaison ne correspond. Essayez un nom de ville, par exemple Lyon.";
     return shown;
   }
 
-  function select(trip) {
-    current = trip;
-    if (byKey[els.select.value] !== trip) {
-      if (!Array.prototype.some.call(els.select.options, function (o) { return o.value === key(trip); })) {
+  function select(leg) {
+    current = leg;
+    if (byKey[els.select.value] !== leg) {
+      if (!Array.prototype.some.call(els.select.options, function (o) { return o.value === key(leg); })) {
         els.search.value = "";
         fillSelect("");
       }
-      els.select.value = key(trip);
+      els.select.value = key(leg);
     }
-    var reverse = byKey[trip.destination + "→" + trip.origin];
+    var reverse = byKey[leg.destination + "→" + leg.origin];
     els.swap.disabled = !reverse;
-    els.swap.title = reverse ? tripLabel(reverse) : "Le trajet inverse n'est pas dans la liste";
-    try { localStorage.setItem(STORAGE_KEY, key(trip)); } catch (e) {}
-    renderTrip();
+    els.swap.title = reverse ? legLabel(reverse) : "La liaison inverse n'est pas dans la liste";
+    try { localStorage.setItem(STORAGE_KEY, key(leg)); } catch (e) {}
+    renderLeg();
   }
 
   els.search.addEventListener("input", function () {
@@ -542,12 +544,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     if (reverse) select(reverse);
   });
 
-  function renderTrip() {
-    var trip = current;
-    $("chart-title").textContent = tripLabel(trip);
+  function renderLeg() {
+    var leg = current;
+    $("chart-title").textContent = legLabel(leg);
 
     // Summary figures over the last 6 months with a best day
-    var recent = trip.best.slice(-6);
+    var recent = leg.best.slice(-6);
     var counts = {};
     recent.forEach(function (b) { counts[b.best] = (counts[b.best] || 0) + 1; });
     var mode = null;
@@ -560,18 +562,24 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
       : "Meilleur jour dans " + counts[mode] + " des " + recent.length + " derniers mois";
     var mean = recent.reduce(function (s, b) { return s + b.probability; }, 0) / (recent.length || 1);
     $("best-chance").textContent = recent.length ? pct.format(mean) : "—";
-    $("best-chance-note").textContent = "Des trains avaient une place ce jour-là (moyenne sur 6 mois)";
-    $("seats").textContent = nf.format(trip.available);
-    $("seats-note").textContent = "Rang " + trip.rank + " sur " + trips.length +
-      " · " + pct1.format(trip.available / trip.total) + " des " + nf.format(trip.total) + " observations";
+    $("best-chance-note").textContent = "Des trajets avaient une place ce jour-là (moyenne sur 6 mois)";
+    $("seats").textContent = nf.format(leg.available);
+    $("seats-note").textContent = "Rang " + leg.rank + " sur " + legs.length +
+      " · " + pct1.format(leg.available / leg.total) + " des " + nf.format(leg.total) + " observations";
 
 
-    tripChart.draw(tripSpec(trip));
+    legChart.draw(legSpec(leg));
   }
 
-  /* Train groups: seat matrices (days before departure x departure dates) of train services */
-  var TR = DATA.trains;
-  var trDates = TR.dates.map(function (s) { return new Date(s + "T00:00:00"); });
+  /* Service groups: seat matrices (days before departure x weeks) of services */
+  var SV = DATA.services;
+  function parseDay(s) { return new Date(s + "T00:00:00"); }
+  var svWeeks = SV.weeks.map(parseDay);
+  var WEEKDAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+  // Departure date of each column (week) of a service's matrix
+  function serviceDates(m) {
+    return svWeeks.map(function (w) { return new Date(w.getFullYear(), w.getMonth(), w.getDate() + m.weekday - 1); });
+  }
   var dayShort = new Intl.DateTimeFormat("fr-FR", { weekday: "short", day: "numeric", month: "long", year: "numeric" });
 
   function unpack(b64) {
@@ -580,10 +588,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     return function (i) { return ((bytes[i >> 2] >> ((i & 3) * 2)) & 3) - 1; }; // -1, 0 or 1
   }
   function hourLabel(h) { return Math.floor(h) + " h " + String(Math.round((h % 1) * 60)).padStart(2, "0"); }
-  function serviceLabel(m) { return pretty(m.origin) + " → " + pretty(m.destination) + " · " + m.time; }
+  function serviceLabel(m) { return m.origin + " → " + m.destination + " · " + WEEKDAYS[m.weekday - 1].slice(0, 3) + ". " + m.time; }
 
-  /* Heatmap of a matrix with days before departure as rows and dates as columns.
-     spec = { cls: function (dateIndex, day) -> class or null, tip: function (dateIndex, day) -> [lines] } */
+  /* Heatmap of a matrix with days before departure as rows and departure dates as columns.
+     spec = { dates: [Date per column], cls: function (column, day) -> class or null, tip: function (column, day) -> [lines] } */
   function MatrixChart(container, label) {
     this.container = container;
     this.svg = document.createElementNS(SVG_NS, "svg");
@@ -610,7 +618,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     this.spec = spec;
     var width = Math.max(this.container.clientWidth, 260);
     var m = { t: 8, r: 8, b: 40, l: 40 };
-    var n = trDates.length, cw = (width - m.l - m.r) / n, ch = width < 560 ? 8 : 10;
+    var dates = spec.dates, n = dates.length, cw = (width - m.l - m.r) / n, ch = width < 560 ? 8 : 10;
     var height = m.t + 31 * ch + m.b;
     this.geom = { m: m, cw: cw, ch: ch };
     function y(d) { return m.t + (30 - d) * ch; }
@@ -632,8 +640,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     }
     out.push('<text class="axis-title" transform="translate(11,' + (m.t + 15.5 * ch) + ') rotate(-90)" text-anchor="middle">Jours avant le départ</text>');
     var every = width < 560 ? 2 : 1;
-    trDates.forEach(function (date, j) {
-      if (date.getDate() !== 1 || date.getMonth() % every !== 0) return;
+    // A tick at the first column of each month
+    dates.forEach(function (date, j) {
+      if (j === 0 || date.getMonth() === dates[j - 1].getMonth() || date.getMonth() % every !== 0) return;
       var xx = m.l + j * cw;
       out.push('<line class="domain" x1="' + xx.toFixed(1) + '" x2="' + xx.toFixed(1) + '" y1="' + (m.t + 31 * ch) + '" y2="' + (m.t + 31 * ch + 4) + '"></line>');
       out.push('<text class="tick" x="' + (xx + 2).toFixed(1) + '" y="' + (m.t + 31 * ch + 16) + '">' + monthShort.format(date) + '</text>');
@@ -653,7 +662,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     var box = this.svg.getBoundingClientRect(), scale = box.width / Number(this.svg.getAttribute("width"));
     var g = this.geom, px = (evt.clientX - box.left) / scale, py = (evt.clientY - box.top) / scale;
     var j = Math.floor((px - g.m.l) / g.cw), row = Math.floor((py - g.m.t) / g.ch);
-    if (j < 0 || j >= trDates.length || row < 0 || row > 30) { this.hideTip(); return; }
+    if (j < 0 || j >= this.spec.dates.length || row < 0 || row > 30) { this.hideTip(); return; }
     var d = 30 - row;
     this.hover.setAttribute("x", g.m.l + j * g.cw);
     this.hover.setAttribute("y", g.m.t + row * g.ch);
@@ -663,7 +672,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     var tip = this.tip;
     tip.textContent = "";
     var head = document.createElement("strong");
-    head.textContent = dayShort.format(trDates[j]) + " · " + dayLabel(d);
+    head.textContent = dayShort.format(this.spec.dates[j]) + " · " + dayLabel(d);
     tip.appendChild(head);
     this.spec.tip(j, d).forEach(function (l) { var s = document.createElement("span"); s.textContent = l; tip.appendChild(s); });
     tip.hidden = false;
@@ -676,8 +685,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   };
 
   /* Map of a group's lines: one segment per pair of successive stops (straight, not the track),
-     its width proportional to the number of the group's trains going through it */
-  var MAP = TR.map;
+     its width proportional to the number of the group's services going through it */
+  var MAP = SV.map;
   var COS_LAT = Math.cos(46.5 * Math.PI / 180);
   var mapBounds = (function () {
     var b = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
@@ -787,7 +796,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     this.hideTip();
 
     var values = [niceCount(maxCount), niceCount(maxCount / 4), niceCount(maxCount / 20)].filter(function (v, i, a) { return a.indexOf(v) === i; });
-    this.legend.innerHTML = '<span>Épaisseur : nombre de trains du groupe par tronçon</span>' + values.map(function (v) {
+    this.legend.innerHTML = '<span>Épaisseur : nombre de services du groupe par tronçon</span>' + values.map(function (v) {
       var w = lineWidth(v);
       return '<span class="legend-item"><svg width="30" height="18" aria-hidden="true"><line class="route" x1="' + (2 + w / 2) + '" x2="' + (28 - w / 2) +
         '" y1="9" y2="9" stroke-width="' + w.toFixed(2) + '"></line></svg>' + nf.format(v) + '</span>';
@@ -818,7 +827,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     var head = document.createElement("strong");
     head.textContent = pretty(MAP.stations[s[0]][0]) + " – " + pretty(MAP.stations[s[1]][0]);
     tip.appendChild(head);
-    [nf.format(s[2]) + " trains du groupe passent par ce tronçon", pct1.format(s[2] / this.total) + " des trains du groupe"].forEach(function (l) {
+    [nf.format(s[2]) + " services du groupe passent par ce tronçon", pct1.format(s[2] / this.total) + " des services du groupe"].forEach(function (l) {
       var span = document.createElement("span"); span.textContent = l; tip.appendChild(span);
     });
     tip.hidden = false;
@@ -830,33 +839,34 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     tip.style.top = ty + "px";
   };
 
-  var trainChart = new MatrixChart($("train-chart"), "Matrice de places : jours avant le départ en lignes, dates de départ en colonnes");
-  var trainTabs = $("train-tabs");
-  var trainMap = new RouteMap($("train-map"), "Carte des lignes du groupe : épaisseur proportionnelle au nombre de trains par tronçon");
-  var currentTrainGroup = 0, currentTrain = null;
-  $("trains-sub").textContent = "Un train est un départ régulier : une origine, une destination et une heure de départ. Sa matrice a une ligne par " +
-    "nombre de jours avant le départ et une colonne par date où il a été proposé ; une case vaut 1 s'il restait une place MAXJEUNE ce jour-là " +
-    "(trains couplés et voitures réunis). Les " + nf.format(TR.services) + " trains proposés au moins " + TR.min_dates +
-    " jours depuis mars 2026 sont regroupés. Chaque matrice est vue comme un échantillon de courbes de réservation (ses colonnes), " +
-    "résumées par " + TR.curve_types.length + " courbes typiques ; deux trains sont proches quand leurs colonnes se répartissent de la même façon " +
-    "entre ces courbes (distance de Hellinger), quelles que soient les dates où ils circulent. Le nombre de courbes et de groupes est la " +
-    "combinaison la plus stable (au moins 3 groupes) quand on rééchantillonne les dates de chaque train.";
+  var serviceChart = new MatrixChart($("service-chart"), "Matrice de places : jours avant le départ en lignes, trajets (un par semaine) en colonnes");
+  var serviceTabs = $("service-tabs");
+  var serviceMap = new RouteMap($("service-map"), "Carte des lignes du groupe : épaisseur proportionnelle au nombre de services par tronçon");
+  var currentGroup = 0, currentService = null;
+  $("services-sub").textContent = "Un trajet est un départ : une gare d'origine, une gare de destination, une date et une heure de départ (voitures et trains " +
+    "couplés réunis). Un service est un départ régulier : les mêmes gares, un jour de la semaine et une heure de départ ; ses trajets " +
+    "sont ses départs de chaque semaine. Sa matrice a une ligne par nombre de jours avant le départ et une colonne par semaine ; une case vaut 1 " +
+    "s'il restait une place MAXJEUNE dans le trajet ce jour-là. Les " + nf.format(SV.n_services) + " services proposés au moins " + SV.min_dates +
+    " semaines depuis mars 2026 sont regroupés. Chaque matrice est vue comme un échantillon de courbes de réservation (ses colonnes), " +
+    "résumées par " + SV.curve_types.length + " courbes typiques ; deux services sont proches quand leurs colonnes se répartissent de la même façon " +
+    "entre ces courbes (distance de Hellinger), quelles que soient les semaines où ils circulent. Le nombre de courbes et de groupes est la " +
+    "combinaison la plus stable (au moins 3 groupes) quand on rééchantillonne les trajets de chaque service.";
 
-  TR.groups.forEach(function (g, i) {
+  SV.groups.forEach(function (g, i) {
     var b = document.createElement("button");
     b.type = "button";
     b.className = "group-tab";
-    b.id = "train-tab-" + i;
+    b.id = "service-tab-" + i;
     b.setAttribute("aria-pressed", "false");
     b.textContent = groupName(i) + " ";
     var count = document.createElement("span");
     count.className = "count";
-    count.textContent = "· " + nf.format(g.size) + " trains";
+    count.textContent = "· " + nf.format(g.size) + " services";
     b.appendChild(count);
-    b.addEventListener("click", function () { currentTrainGroup = i; currentTrain = null; renderTrains(); });
-    trainTabs.appendChild(b);
+    b.addEventListener("click", function () { currentGroup = i; currentService = null; renderServices(); });
+    serviceTabs.appendChild(b);
   });
-  $("train-reset").addEventListener("click", function () { currentTrain = null; renderTrains(); });
+  $("service-reset").addEventListener("click", function () { currentService = null; renderServices(); });
 
   function legendHTML(items) {
     return items.map(function (it) {
@@ -873,45 +883,48 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     return out.join("") + '</svg>';
   }
 
-  function renderTrains() {
-    var g = TR.groups[currentTrainGroup], t = currentTrain;
-    Array.prototype.forEach.call(trainTabs.children, function (b, i) { b.setAttribute("aria-pressed", String(i === currentTrainGroup)); });
-    $("train-reset").hidden = !t;
-    $("train-chart").hidden = !t;
-    $("train-map").hidden = !!t;
-    $("train-size").textContent = nf.format(g.size);
-    $("train-seats").textContent = pct.format(g.seat_share);
-    $("train-hour").textContent = hourLabel(g.median_hour);
-    $("train-trips").textContent = "Trajets les plus fréquents du groupe : " + g.top_trips.map(function (x) {
-      return pretty(x[0]) + " → " + pretty(x[1]) + " (" + x[2] + " trains)";
+  function renderServices() {
+    var g = SV.groups[currentGroup], t = currentService;
+    Array.prototype.forEach.call(serviceTabs.children, function (b, i) { b.setAttribute("aria-pressed", String(i === currentGroup)); });
+    $("service-reset").hidden = !t;
+    $("service-chart").hidden = !t;
+    $("service-map").hidden = !!t;
+    $("service-size").textContent = nf.format(g.size);
+    $("service-seats").textContent = pct.format(g.seat_share);
+    $("service-hour").textContent = hourLabel(g.median_hour);
+    var topDay = g.weekday_shares.indexOf(Math.max.apply(null, g.weekday_shares));
+    $("service-weekday").textContent = WEEKDAYS[topDay] + " (" + pct.format(g.weekday_shares[topDay]) + ")";
+    $("service-legs").textContent = "Liaisons les plus fréquentes du groupe : " + g.top_legs.map(function (x) {
+      return x[0] + " → " + x[1] + " (" + x[2] + " services)";
     }).join(" ; ") + ".";
 
     if (t) {
       var cell = unpack(t.matrix);
-      $("train-title").textContent = serviceLabel(t);
-      $("train-view-sub").textContent = "Matrice du train : proposé " + t.dates + " jours, place disponible dans " + pct.format(t.seat_share) +
+      $("service-title").textContent = serviceLabel(t);
+      $("service-view-sub").textContent = "Matrice du service : proposé " + t.dates + " semaines, place disponible dans " + pct.format(t.seat_share) +
         " des cases, écart au centre du groupe " + dec2.format(t.distance) + " (distance de Hellinger, de 0 à 1).";
-      $("train-legend").innerHTML = legendHTML([["c4", "Place MAXJEUNE disponible"], ["c2", "Pas de place"], ["nd", "Pas proposé ou pas de relevé"]]);
-      trainChart.draw({
+      $("service-legend").innerHTML = legendHTML([["c4", "Place MAXJEUNE disponible"], ["c2", "Pas de place"], ["nd", "Pas proposé ou pas de relevé"]]);
+      serviceChart.draw({
+        dates: serviceDates(t),
         cls: function (j, d) { var v = cell(j * 31 + d); return v === 1 ? "c4" : v === 0 ? "c2" : null; },
         tip: function (j, d) { var v = cell(j * 31 + d); return [v === 1 ? "Place MAXJEUNE disponible" : v === 0 ? "Pas de place" : "Pas proposé ou pas de relevé"]; }
       });
     } else {
-      $("train-title").textContent = groupName(currentTrainGroup) + " : lignes de " + nf.format(g.size) + " trains";
-      $("train-view-sub").textContent = "Chaque trait relie deux arrêts successifs des trains du groupe (en ligne droite, pas le tracé des voies ; " +
-        "seuls les arrêts où MAXJEUNE est proposé sont connus). Son épaisseur est proportionnelle au nombre de trains du groupe qui passent par ce tronçon. " +
-        "Choisissez un train dans la liste pour voir sa matrice de places.";
-      $("train-legend").textContent = "";
-      trainMap.draw(MAP.groups[currentTrainGroup], g.size);
+      $("service-title").textContent = groupName(currentGroup) + " : lignes de " + nf.format(g.size) + " services";
+      $("service-view-sub").textContent = "Chaque trait relie deux arrêts successifs des services du groupe (en ligne droite, pas le tracé des voies ; " +
+        "seuls les arrêts où MAXJEUNE est proposé sont connus). Son épaisseur est proportionnelle au nombre de services du groupe qui passent par ce tronçon. " +
+        "Choisissez un service dans la liste pour voir sa matrice de places.";
+      $("service-legend").textContent = "";
+      serviceMap.draw(MAP.groups[currentGroup], g.size);
     }
 
     var order = g.curve_shares.map(function (_, i) { return i; }).sort(function (a, b) { return g.curve_shares[b] - g.curve_shares[a]; }).slice(0, 8);
-    var strip = $("train-curves");
+    var strip = $("service-curves");
     strip.textContent = "";
     order.forEach(function (i) {
       var item = document.createElement("div");
       item.className = "curve";
-      item.innerHTML = curveSVG(TR.curve_types[i]);
+      item.innerHTML = curveSVG(SV.curve_types[i]);
       var label = document.createElement("span");
       label.textContent = pct.format(g.curve_shares[i]);
       item.appendChild(label);
@@ -919,33 +932,33 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
       strip.appendChild(item);
     });
 
-    $("train-members-count").textContent = g.members.length + " trains les plus typiques sur " + nf.format(g.size);
-    var list = $("train-member-list");
+    $("service-members-count").textContent = g.members.length + " services les plus typiques sur " + nf.format(g.size);
+    var list = $("service-member-list");
     list.textContent = "";
     list.appendChild(memberButton("Carte du groupe", "toutes les lignes", t === null,
-      function () { currentTrain = null; renderTrains(); }, "centre"));
+      function () { currentService = null; renderServices(); }, "centre"));
     g.members.forEach(function (m) {
-      list.appendChild(memberButton(serviceLabel(m), m.dates + " j · " + pct.format(m.seat_share), m === t, function () {
-        currentTrain = m;
-        renderTrains();
-        var top = $("train-view").getBoundingClientRect().top;
-        if (top < 0) $("train-view").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+      list.appendChild(memberButton(serviceLabel(m), m.dates + " sem. · " + pct.format(m.seat_share), m === t, function () {
+        currentService = m;
+        renderServices();
+        var top = $("service-view").getBoundingClientRect().top;
+        if (top < 0) $("service-view").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
       }));
     });
   }
-  renderTrains();
+  renderServices();
 
   var first = new Date(DATA.departures_from + "T00:00:00");
   var last = new Date(DATA.generated + "T00:00:00");
   $("method-window").textContent =
-    "Trajets : départs du " + dayLong.format(first) + " au " + dayLong.format(last) + ", " + trips.length +
-    " trajets avec le plus de places. Groupes de trains : départs du " + dayLong.format(trDates[0]) + " au " +
-    dayLong.format(trDates[trDates.length - 1]) + ". Page générée par uv run main.py best-time-page.";
+    "Liaisons : départs du " + dayLong.format(first) + " au " + dayLong.format(last) + ", " + legs.length +
+    " liaisons avec le plus de places. Groupes de services : départs du " + dayLong.format(parseDay(SV.first)) + " au " +
+    dayLong.format(parseDay(SV.last)) + ". Page générée par uv run main.py best-time-page.";
 
-  // Start on the remembered trip, or the trip with the most seats
+  // Start on the remembered leg, or the leg with the most seats
   fillSelect("");
   var saved = null;
   try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) {}
-  select(byKey[saved] || trips[0]);
+  select(byKey[saved] || legs[0]);
 })();
 </script>

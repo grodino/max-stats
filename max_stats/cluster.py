@@ -1,6 +1,7 @@
-"""Groups of trips ("Groupes de trajets") and of train services ("Groupes
-de trains"). The commands that run them are in main.py: ``cluster-trips``,
-``cluster-trains`` and ``best-time-page`` (which shows the train groups)."""
+"""Groups of legs ("Groupes de liaisons") and of services ("Groupes de
+services"), see ``max_stats.utils`` for the keys. The commands that run them
+are in main.py: ``cluster-legs``, ``cluster-services`` and
+``best-time-page`` (which shows the service groups)."""
 
 import json
 from datetime import date, timedelta
@@ -12,16 +13,21 @@ from max_stats.utils import (
     DATA_FOLDER,
     HAS_SEAT,
     IATA_MATCH,
+    LEG,
     MAXJEUNE_FOLDER,
     PEAK_FROM,
+    RUN,
+    SERVICE,
+    WEEKDAY,
     holiday_peak_days,
+    scope_filters,
     station_coordinates,
-    trip_filters,
+    station_names,
 )
 
 
 def wasserstein_embedding(probability: list[list[float | None]], levels: int):
-    """Embed a trip's (month x days before) matrix so that Euclidean distances
+    """Embed a leg's (month x days before) matrix so that Euclidean distances
     are Wasserstein-2 distances.
 
     Each month's row is turned into a distribution over the booking days
@@ -32,9 +38,9 @@ def wasserstein_embedding(probability: list[list[float | None]], levels: int):
     levels. The squared Euclidean distance between two embeddings is then the
     mean, over months, of the squared Wasserstein-2 distance (in days), and
     the mean of several embeddings is their Wasserstein barycenter: plain
-    k-means clusters the trips with this distance.
+    k-means clusters the legs with this distance.
 
-    Months without any seat have no distribution: they take the trip's
+    Months without any seat have no distribution: they take the leg's
     average distribution over its other months. Returns the embedding and
     the number of filled months.
     """
@@ -78,10 +84,10 @@ def choose_k(
     X, n_months: int, max_k: int = 12, n_boot: int = 30, n_ref: int = 20, seed: int = 0
 ) -> pl.DataFrame:
     """Scores to choose the number of k-means clusters of the embeddings ``X``
-    (one row per trip, ``n_months`` blocks of quantiles, see
+    (one row per leg, ``n_months`` blocks of quantiles, see
     ``wasserstein_embedding``), for k = 1..``max_k``.
 
-    - ``rms_days``: RMS distance of the trips to their centroid, in days.
+    - ``rms_days``: RMS distance of the legs to their centroid, in days.
     - ``silhouette``: mean silhouette (k >= 2), higher is better separated.
     - ``gap`` and ``gap_sd``: gap statistic (Tibshirani, Walther and Hastie,
       2001), log within-cluster dispersion of ``n_ref`` reference datasets
@@ -148,20 +154,20 @@ def choose_k(
     return pl.DataFrame(rows)
 
 
-def trip_embeddings(data: dict, levels: int = 100):
-    """Wasserstein embeddings of all the trips of ``top_trips_data`` and
-    the number of trip-months without seats that were filled."""
+def leg_embeddings(data: dict, levels: int = 100):
+    """Wasserstein embeddings of all the legs of ``top_legs_data`` and
+    the number of leg-months without seats that were filled."""
     import numpy as np
 
-    embedded = [wasserstein_embedding(t["probability"], levels) for t in data["trips"]]
+    embedded = [wasserstein_embedding(t["probability"], levels) for t in data["legs"]]
     return np.stack([e for e, _ in embedded]), sum(n for _, n in embedded)
 
 
-def cluster_trip_data(data: dict, k: int, levels: int = 100, seed: int = 0) -> dict:
-    """k-means of the trips of ``top_trips_data`` with the Wasserstein-2
+def cluster_leg_data(data: dict, k: int, levels: int = 100, seed: int = 0) -> dict:
+    """k-means of the legs of ``top_legs_data`` with the Wasserstein-2
     distance between their (month x days before) matrices.
 
-    Groups are numbered by size, largest first. Returns, by trip, the group
+    Groups are numbered by size, largest first. Returns, by leg, the group
     (``labels``) and the distance to its barycenter in days (``distance``);
     by group, the barycenter as a (month x days before) matrix of the share
     of the month's seats (``barycenters``); the silhouette of the clustering,
@@ -172,7 +178,7 @@ def cluster_trip_data(data: dict, k: int, levels: int = 100, seed: int = 0) -> d
     from sklearn.metrics import silhouette_score
 
     n_months = len(data["months"])
-    X, filled_months = trip_embeddings(data, levels)
+    X, filled_months = leg_embeddings(data, levels)
     model = KMeans(n_clusters=k, n_init=20, random_state=seed).fit(X)
 
     order = np.argsort(-np.bincount(model.labels_, minlength=k), kind="stable")
@@ -198,36 +204,46 @@ def cluster_trip_data(data: dict, k: int, levels: int = 100, seed: int = 0) -> d
     }
 
 
-# Train services: one (origin, destination, departure time) seen over many dates
-SERVICE = ["origine", "destination", "heure_depart"]
+# Services (``SERVICE``): one (origin, destination, weekday, departure time)
+# seen over many weeks
 SERVICES_FROM = date(2026, 3, 1)  # departures under the current quota releases
 # Days before departure used in the distance: the J-30 row is missing for most
 # columns (the snapshot taken 30 days before rarely lists the date yet)
 DISTANCE_DAYS = 30
-# Hyperparameters chosen with cluster-trains --choose on the November 2026 data
-# (most stable pair with at least 3 groups; 16, 24 and 32 curve types are
-# within 0.003 of each other, 4 groups is the clear peak)
-TRAIN_CURVE_TYPES = 32
-TRAIN_GROUPS = 4
+# Hyperparameters chosen with cluster-services --choose on the November 2026
+# data (most stable pair with at least 3 groups; all pairs with 3 or 4
+# groups are within 0.015 of each other, 5 groups and more are much less
+# stable)
+SERVICE_CURVE_TYPES = 8
+SERVICE_GROUPS = 3
+
+
+def service_weeks(first: date, last: date) -> list[date]:
+    """Monday of each week from ``first`` to ``last``: the columns of the
+    service matrices. The trip of a service in week ``j`` leaves on
+    ``weeks[j] + (weekday - 1)`` days."""
+    start = first - timedelta(days=first.weekday())
+    return [start + timedelta(weeks=j) for j in range((last - start).days // 7 + 1)]
 
 
 def service_matrices(first: date = SERVICES_FROM):
-    """Seat matrix of every train service departing from ``first``.
+    """Seat matrix of every service departing from ``first``.
 
-    A service is an (origin, destination, departure time) triple. Its matrix
-    M has one row per number of days before departure (0-30) and one column
-    per departure date; a cell is 1 if the service had a MAXJEUNE seat in
-    that day's snapshot, 0 if not, and -1 if it was not listed (not running
-    that date, or no snapshot). Rows of the same service and date (coupled
-    trains with different numbers, several carriages) are merged: there is a
-    seat if any of them has one. Buses, international trains and OUIGO are
-    left out, as in ``booking_lead_time_table``, and so are legs between two
-    stations of the same city.
+    A service (``SERVICE``) is an (origin, destination, weekday, departure
+    time) key. Its matrix M has one row per number of days before departure
+    (0-30) and one column per week, the trip of that week; a cell is 1 if
+    the trip had a MAXJEUNE seat in that day's snapshot, 0 if not, and -1 if
+    it was not listed (not running that date, before ``first``, or no
+    snapshot). Rows of the same trip (``TRIP``: coupled units with
+    different numbers, several carriages) are merged: there is a seat if any
+    of them has one. Buses, international trains and OUIGO are left out, as
+    in ``booking_lead_time_table``, and so are legs between two stations of
+    the same city.
 
     Returns the services (with their ``id``, the index in the array), the
-    array of all matrices, shaped (service, date, days before), and the
-    dates. Files are read one at a time and written into the array, which
-    is about 200 MB for 45 000 services and 255 dates.
+    array of all matrices, shaped (service, week, days before), the weeks
+    (``service_weeks``) and the last departure date. Files are read one at a time and written into
+    the array, which is about 250 MB for 180 000 services and 44 weeks.
     """
     import numpy as np
 
@@ -236,25 +252,35 @@ def service_matrices(first: date = SERVICES_FROM):
         for file in sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
     ]
     last = max(day for _, day in files)
-    dates = pl.date_range(first, last, eager=True).to_list()
+    weeks = service_weeks(first, last)
     services = pl.DataFrame(
-        schema={"origine": pl.String, "destination": pl.String, "heure_depart": pl.Time, "id": pl.Int32}
+        schema={
+            "origine_iata": pl.String,
+            "destination_iata": pl.String,
+            "weekday": pl.Int8,
+            "heure_depart": pl.Time,
+            "id": pl.Int32,
+        }
     )
-    matrices = np.full((30_000, len(dates), 31), -1, dtype=np.int8)
+    matrices = np.full((100_000, len(weeks), 31), -1, dtype=np.int8)
     for file, booking_day in files:
         if booking_day < first - timedelta(days=30):
             continue
         cells = (
             pl.scan_parquet(file)
             .filter(
-                *trip_filters(name="origine"),
-                *trip_filters(name="destination"),
+                *scope_filters(name="origine"),
+                *scope_filters(name="destination"),
                 ~pl.col("axe").str.starts_with("OUIGO"),
                 pl.col("date").is_between(first, last),
-                # legs within one city (Lyon Part-Dieu -> Perrache) are not trips
+                # Legs within one city (Lyon Part-Dieu -> Perrache, both
+                # "LYON (intramuros)" in the data) are not journeys
                 pl.col("origine") != pl.col("destination"),
             )
-            .with_columns(days_before=(pl.col("date") - BOOKING_DAY).dt.total_days())
+            .with_columns(
+                weekday=WEEKDAY,
+                days_before=(pl.col("date") - BOOKING_DAY).dt.total_days(),
+            )
             .filter(pl.col("days_before").is_between(0, 30))
             .group_by(*SERVICE, "date", "days_before")
             .agg(seat=HAS_SEAT.any())
@@ -269,20 +295,20 @@ def service_matrices(first: date = SERVICES_FROM):
                 [services, new.with_columns(id=pl.int_range(start, start + new.height, dtype=pl.Int32))]
             )
             if services.height > len(matrices):
-                grow = np.full((10_000, len(dates), 31), -1, dtype=np.int8)
+                grow = np.full((max(50_000, services.height - len(matrices)), len(weeks), 31), -1, dtype=np.int8)
                 matrices = np.concatenate([matrices, grow])
         cells = cells.join(services, on=SERVICE)
         i = cells["id"].to_numpy()
-        j = (cells["date"].to_numpy() - np.datetime64(first)).astype("timedelta64[D]").astype(int)
+        j = (cells["date"].to_numpy() - np.datetime64(weeks[0])).astype("timedelta64[D]").astype(int) // 7
         k = cells["days_before"].to_numpy()
         # A day with two snapshots keeps the seat if either had one
         matrices[i, j, k] = np.maximum(matrices[i, j, k], cells["seat"].cast(pl.Int8).to_numpy())
-    return services, matrices[: services.height], dates
+    return services, matrices[: services.height], weeks, last
 
 
-def train_cluster_input(min_dates: int = 100) -> dict:
-    """Services proposed on at least ``min_dates`` departure dates, with
-    their matrices and their columns (one booking curve per departure date,
+def service_cluster_input(min_dates: int = 30) -> dict:
+    """Services proposed on at least ``min_dates`` departure dates (weeks),
+    with their matrices and their columns (one booking curve per trip,
     J-0..J-29) for the distance.
 
     The few missing cells of a listed column (about 1%: days without
@@ -290,8 +316,8 @@ def train_cluster_input(min_dates: int = 100) -> dict:
     """
     import numpy as np
 
-    services, matrices, dates = service_matrices()
-    observed = (matrices >= 0).any(axis=2)  # (service, date): proposed that date
+    services, matrices, weeks, last = service_matrices()
+    observed = (matrices >= 0).any(axis=2)  # (service, week): trip listed that week
     keep = observed.sum(axis=1) >= min_dates
     services = services.filter(pl.Series(keep)).with_row_index("row")
     matrices, observed = matrices[keep], observed[keep]
@@ -307,7 +333,8 @@ def train_cluster_input(min_dates: int = 100) -> dict:
         "services": services,
         "matrices": matrices,
         "observed": observed,
-        "dates": dates,
+        "weeks": weeks,
+        "last": last,
         "curves": np.nan_to_num(curves[owner, column]),  # (column, day)
         "owner": owner,  # service row of each column
         "min_dates": min_dates,
@@ -333,7 +360,7 @@ def fit_curve_types(curves, n_types: int, seed: int = 0):
     return MiniBatchKMeans(n_clusters=n_types, n_init=3, random_state=seed, batch_size=8192).fit(curves)
 
 
-def choose_train_clusters(
+def choose_service_clusters(
     data: dict,
     curve_types: tuple = (8, 16, 24, 32),
     groups: range = range(2, 13),
@@ -344,11 +371,11 @@ def choose_train_clusters(
 
     ``stability``: adjusted Rand index between the groups of all the data and
     the groups refitted (another seed) on bootstrap samples where each
-    service's columns are drawn with replacement, i.e. other departure dates
-    of the same trains; mean and 10th percentile over ``n_boot`` samples.
+    service's columns are drawn with replacement, i.e. other trips of the
+    same service; mean and 10th percentile over ``n_boot`` samples.
     ``silhouette``: on 3000 services, comparable only for the same number of
     curve types. The chosen pair is the most stable one with at least 3
-    groups: 2 groups are always the most stable split (trains with many
+    groups: 2 groups are always the most stable split (services with many
     seats or with few) and say little.
     """
     import numpy as np
@@ -387,8 +414,8 @@ def choose_train_clusters(
     return pl.DataFrame(rows)
 
 
-def fit_train_clusters(data: dict, curve_types: int, groups: int, seed: int = 0) -> dict:
-    """Groups of train services: k-means of their curve-type shares with the
+def fit_service_clusters(data: dict, curve_types: int, groups: int, seed: int = 0) -> dict:
+    """Groups of services: k-means of their curve-type shares with the
     Hellinger distance (see ``curve_histograms``). Groups are numbered by
     size, largest first; ``distance`` is the Hellinger distance of each
     service to its group's centre."""
@@ -415,20 +442,31 @@ def fit_train_clusters(data: dict, curve_types: int, groups: int, seed: int = 0)
     }
 
 
-def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
-    """Groups of train services for the best-time page: for each group,
-    its curve-type shares, a few facts, and the matrices of its
-    ``n_members`` most typical services, each packed as 2 bits per cell
-    (0: not listed, 1: no seat, 2: seat; cells in date-major order). The
-    map of each group's lines is added by ``train_route_map``."""
+def service_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
+    """Groups of services for the best-time page: for each group, its
+    curve-type shares, a few facts, and the matrices of its ``n_members``
+    most typical services, each packed as 2 bits per cell (0: not listed,
+    1: no seat, 2: seat; cells in week-major order). The map of each
+    group's lines is added by ``service_route_map``."""
     import base64
+
     import numpy as np
 
     services, matrices = data["services"], data["matrices"]
+    names = dict(station_names().iter_rows())
     hours = np.array([t.hour + t.minute / 60 for t in services["heure_depart"].to_list()])
+    weekday = services["weekday"].to_numpy()
     holiday_eves = set(holiday_peak_days())
-    peak_day = np.array([d.isoweekday() in (5, 7) or d in holiday_eves for d in data["dates"]])
+    # (weekday - 1, week): the trip of that weekday and week leaves on a peak day
+    peak_day = np.array(
+        [
+            [(d := week + timedelta(days=k)).isoweekday() in (5, 7) or d in holiday_eves for week in data["weeks"]]
+            for k in range(7)
+        ]
+    )
     afternoon = hours >= PEAK_FROM.hour
+    listed = data["observed"]  # (service, week)
+    peak = afternoon[:, None] & peak_day[weekday - 1]  # (service, week)
 
     def pack(matrix) -> str:
         values = (matrix.astype(np.int16) + 1).ravel()  # -1/0/1 -> 0/1/2
@@ -441,11 +479,11 @@ def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
         rows = np.flatnonzero(fit["labels"] == g)
         member = matrices[rows]
         typical = rows[np.argsort(fit["distance"][rows], kind="stable")[:n_members]]
-        trips = (
+        legs = (
             services[rows.tolist()]
-            .group_by("origine", "destination")
+            .group_by(LEG)
             .len()
-            .sort("len", "origine", "destination", descending=[True, False, False])
+            .sort("len", *LEG, descending=[True, False, False])
             .head(5)
         )
         groups.append(
@@ -453,16 +491,17 @@ def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
                 "size": len(rows),
                 "seat_share": round(float((member == 1).sum() / (member >= 0).sum()), 4),
                 "median_hour": float(np.median(hours[rows])),
-                "peak_share": round(float((afternoon[rows][:, None] & peak_day[None, :] & (member >= 0).any(axis=2)).sum()
-                                          / (member >= 0).any(axis=2).sum()), 4),
+                "peak_share": round(float((peak[rows] & listed[rows]).sum() / listed[rows].sum()), 4),
+                "weekday_shares": np.round(np.bincount(weekday[rows] - 1, minlength=7) / len(rows), 4).tolist(),
                 "curve_shares": np.round(fit["center_shares"][g], 4).tolist(),
-                "top_trips": [[o, d, n] for o, d, n in trips.iter_rows()],
+                "top_legs": [[names.get(o, o), names.get(d, d), n] for o, d, n in legs.iter_rows()],
                 "members": [
                     {
-                        "origin": services["origine"][r],
-                        "destination": services["destination"][r],
+                        "origin": names.get(services["origine_iata"][r], services["origine_iata"][r]),
+                        "destination": names.get(services["destination_iata"][r], services["destination_iata"][r]),
+                        "weekday": int(services["weekday"][r]),
                         "time": f"{services['heure_depart'][r]:%H:%M}",
-                        "dates": int(data["observed"][r].sum()),
+                        "dates": int(listed[r].sum()),
                         "seat_share": round(float((matrices[r] == 1).sum() / (matrices[r] >= 0).sum()), 4),
                         "distance": round(float(fit["distance"][r]), 3),
                         "matrix": pack(matrices[r]),
@@ -472,19 +511,21 @@ def train_cluster_page_data(data: dict, fit: dict, n_members: int = 30) -> dict:
             }
         )
     return {
-        "dates": [f"{d:%Y-%m-%d}" for d in data["dates"]],
+        "weeks": [f"{w:%Y-%m-%d}" for w in data["weeks"]],
+        "first": f"{SERVICES_FROM:%Y-%m-%d}",
+        "last": f"{data['last']:%Y-%m-%d}",
         "min_dates": data["min_dates"],
-        "services": len(matrices),
+        "n_services": len(matrices),
         "curve_types": np.round(fit["curve_types"], 3).tolist(),
         "groups": groups,
     }
 
 
-def train_legs(first: date = SERVICES_FROM) -> pl.DataFrame:
-    """Every leg (train number, date, origin and destination station) listed
-    for departures from ``first``, with the same filters as
+def run_rows(first: date = SERVICES_FROM) -> pl.DataFrame:
+    """Every row (run, origin and destination station) listed for departures
+    from ``first``, with its service key, and the same filters as
     ``service_matrices`` except legs within one city, which are kept: they
-    help to order a train's stops."""
+    help to order a run's stops."""
     files = [
         file
         for file in sorted(MAXJEUNE_FOLDER.glob("*.parquet"))
@@ -493,61 +534,61 @@ def train_legs(first: date = SERVICES_FROM) -> pl.DataFrame:
     return (
         pl.scan_parquet(files)
         .filter(
-            *trip_filters(name="origine"),
-            *trip_filters(name="destination"),
+            *scope_filters(name="origine"),
+            *scope_filters(name="destination"),
             ~pl.col("axe").str.starts_with("OUIGO"),
             pl.col("date") >= first,
         )
-        .select("train_no", "date", *SERVICE, "heure_arrivee", "origine_iata", "destination_iata")
+        .with_columns(weekday=WEEKDAY)
+        .select(*RUN, *SERVICE, "heure_arrivee", "origine", "destination")
         .unique()
         .collect(engine="streaming")
     )
 
 
-def service_paths(legs: pl.DataFrame) -> pl.DataFrame:
-    """Stations (iata codes) each train service stops at, from its origin to
-    its destination.
+def service_paths(rows: pl.DataFrame) -> pl.DataFrame:
+    """Stations (iata codes) each service stops at, from its origin to its
+    destination.
 
-    A train (number and date) lists one leg per pair of its stops, so its
-    stops are ordered by their time after the departure of its longest leg
-    (modulo 24 h, for trains running past midnight). A leg then goes through
-    the stops between its origin and destination. A service can be run by
-    several trains that do not all stop at the same stations: it keeps its
-    most frequent sequence of stops (the one of 99 % of its dates on
-    average). Only stops listed in MAXJEUNE are known.
+    A run (``RUN``: train number and date) lists one row per pair of its
+    stops, so its stops are ordered by their time after the departure of
+    its longest row (modulo 24 h, for runs past midnight). A row then goes
+    through the stops between its origin and destination. A service can be
+    run by several train numbers that do not all stop at the same stations:
+    it keeps its most frequent sequence of stops. Only stops listed in
+    MAXJEUNE are known.
     """
-    run = ["train_no", "date"]
 
     def minutes(name: str) -> pl.Expr:
         return pl.col(name).dt.hour().cast(pl.Int32) * 60 + pl.col(name).dt.minute().cast(pl.Int32)
 
-    legs = legs.with_columns(depart=minutes("heure_depart"), arrive=minutes("heure_arrivee")).with_row_index("leg")
-    start = legs.group_by(run).agg(
+    rows = rows.with_columns(depart=minutes("heure_depart"), arrive=minutes("heure_arrivee")).with_row_index("row")
+    start = rows.group_by(RUN).agg(
         start=pl.col("depart").sort_by((pl.col("arrive") - pl.col("depart")) % 1440).last()
     )
     stops = (
         pl.concat(
             [
-                legs.select(*run, iata="origine_iata", minute="depart"),
-                legs.select(*run, iata="destination_iata", minute="arrive"),
+                rows.select(*RUN, iata="origine_iata", minute="depart"),
+                rows.select(*RUN, iata="destination_iata", minute="arrive"),
             ]
         )
-        .join(start, on=run)
-        .group_by(*run, "iata")
+        .join(start, on=RUN)
+        .group_by(*RUN, "iata")
         .agg(offset=((pl.col("minute") - pl.col("start")) % 1440).min())
-        .sort(*run, "offset", "iata")
-        .group_by(run, maintain_order=True)
+        .sort(*RUN, "offset", "iata")
+        .group_by(RUN, maintain_order=True)
         .agg(stops=pl.col("iata"))
     )
-    legs = legs.join(stops, on=run)
-    position = legs.select("leg", "origine_iata", "destination_iata", "stops").explode("stops").with_columns(
-        k=pl.int_range(pl.len()).over("leg")
+    rows = rows.join(stops, on=RUN)
+    position = rows.select("row", "origine_iata", "destination_iata", "stops").explode("stops").with_columns(
+        k=pl.int_range(pl.len()).over("row")
     )
-    origin = position.filter(pl.col("stops") == pl.col("origine_iata")).group_by("leg").agg(first=pl.col("k").min())
-    destination = position.filter(pl.col("stops") == pl.col("destination_iata")).group_by("leg").agg(last=pl.col("k").max())
+    origin = position.filter(pl.col("stops") == pl.col("origine_iata")).group_by("row").agg(first=pl.col("k").min())
+    destination = position.filter(pl.col("stops") == pl.col("destination_iata")).group_by("row").agg(last=pl.col("k").max())
     return (
-        legs.join(origin, on="leg")
-        .join(destination, on="leg")
+        rows.join(origin, on="row")
+        .join(destination, on="row")
         .filter(pl.col("last") > pl.col("first"))
         .with_columns(path=pl.col("stops").list.slice(pl.col("first"), pl.col("last") - pl.col("first") + 1))
         .group_by(*SERVICE, "path")
@@ -575,8 +616,8 @@ def france_outline(decimals: int = 2) -> list:
     return rings
 
 
-def train_route_map(services: pl.DataFrame, labels) -> dict:
-    """Lines of each group of train services, for the best-time page.
+def service_route_map(services: pl.DataFrame, labels) -> dict:
+    """Lines of each group of services, for the best-time page.
 
     A section joins two successive stops of a service (``service_paths``),
     in either direction; its count in a group is the number of the group's
@@ -584,8 +625,8 @@ def train_route_map(services: pl.DataFrame, labels) -> dict:
     the data, longitude, latitude), each group's sections as [station,
     station, count] and the outline of France. Requires ``download-aux``.
     """
-    legs = train_legs()
-    paths = service_paths(legs)
+    rows = run_rows()
+    paths = service_paths(rows)
     sections = (
         services.select(SERVICE)
         .with_columns(group=pl.Series(labels))
@@ -603,8 +644,8 @@ def train_route_map(services: pl.DataFrame, labels) -> dict:
     names = (
         pl.concat(
             [
-                legs.select(iata="origine_iata", name="origine"),
-                legs.select(iata="destination_iata", name="destination"),
+                rows.select(iata="origine_iata", name="origine"),
+                rows.select(iata="destination_iata", name="destination"),
             ]
         )
         .with_columns(pl.col("iata").replace(IATA_MATCH))
